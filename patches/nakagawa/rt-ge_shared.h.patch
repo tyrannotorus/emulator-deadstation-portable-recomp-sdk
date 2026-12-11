@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge_shared.h b/src/rt/ge_shared.h
-index 803247d3..d0cee1ac 100644
+index 803247d3..460d1ae7 100644
 --- a/src/rt/ge_shared.h
 +++ b/src/rt/ge_shared.h
 @@ -401,12 +401,31 @@ typedef struct GeTnlParams {
@@ -47,10 +47,10 @@ index 803247d3..d0cee1ac 100644
 +    uint32_t vtx_stride;               /* with vtx_off NULL: vertex u's offset is u * vtx_stride */
 +    const uint16_t *tri16;             /* set: `tri` as 16-bit indices, read in its place */
 +    /* ring != 0: ge.c wrote the PRIM's record, raw vertices, corners and indices into the renderer's T&L ring
-+     * (gegpu_ring_get): its first index there, its record's byte offset, and per region (0 indices, 1 the rest) the oldest
-+     * position it reads and the ring's end after it */
-+    uint32_t ring, ring_first, ring_param;
-+    uint64_t ring_lo[2], ring_end[2];
++     * (gegpu_ring_get): its first index there, its record's byte offset, its first corner's index, and per region (0 indices,
++     * 1 records and raw vertices, 2 corners) the oldest position it reads and the ring's end after it */
++    uint32_t ring, ring_first, ring_param, ring_corner;
++    uint64_t ring_lo[3], ring_end[3];
  } GeTnlPrim;
  
  /* Implemented in ge.c. */

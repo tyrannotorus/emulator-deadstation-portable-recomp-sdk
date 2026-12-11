@@ -1,8 +1,9 @@
-// The Brick's screen. VK_KHR_display tears here, so Vulkan renders straight into /dev/fb0: its memory is
-// imported as a dma-buf (Allwinner's FBIOGET_DMABUF) and its pages from FirstPage on are linear BGRA8
-// render targets. A thread pans to each frame once its fence signals (FBIOPAN_DISPLAY waits for the
-// vblank). Frames are 640 x 480, with fb0 set to that mode and the display engine scaling it to the
-// panel, which cuts memory traffic. NextUI's mode and page are restored at the end.
+// The handheld's screen. VK_KHR_display tears on the Brick, so Vulkan renders straight into /dev/fb0: its memory is
+// imported as a dma-buf (Allwinner's FBIOGET_DMABUF) and pages of it are linear BGRA8 render targets. A thread pans to each
+// frame once its fence signals (FBIOPAN_DISPLAY waits for the vblank). The pages: the Brick's from FirstPage on, in NextUI's
+// mode; an H700's after NextUI's own two, where Deadstation Portable draws its menu over the game (its ui/src/host.cpp
+// menuPages), fb0's height raised to reach them, each page's first row where the driver can bind an image. NextUI's mode and
+// page are restored at the end.
 #pragma once
 #include "vk.h"
 
@@ -21,34 +22,28 @@
 class Panel
 {
 public:
-	static constexpr uint32_t Pages = 4;
+	static constexpr uint32_t MaxPages = 4;
 
 	~Panel() { term(); }
 	// false, with the reason in error, without fb0 or its import
-	// native: fb0 at the panel's own size (1024 x 768), else 640 x 480 scaled by the display engine
+	// native: fb0 at the screen's own size (the Brick's 1024 x 768), else the Brick's 640 x 480 scaled by the display engine
+	// (an H700's always its own)
 	bool init(vk::Device device, bool native, std::string& error, uint32_t smallWidth = 640);
 	void term();
 
+	// the frames' pages: MaxPages, or three where fb0 holds no more (an RG SP's)
+	uint32_t pageCount() const { return pages; }
 	vk::Extent2D extent() const { return { mode.xres, mode.yres }; }
-	bool nativeMode() const { return mode.xres == var.xres && mode.yres == var.yres; }	// frames at the panel's own size
 	static constexpr vk::Format format() { return vk::Format::eB8G8R8A8Unorm; }
 	vk::ImageView view(uint32_t page) const { return *views[page]; }
 	vk::Image image(uint32_t page) const { return *images[page]; }
 	float refreshRate() const { return refresh; }
-	// the panel at an NTSC game's rate until term: refreshRate then says so. False, with the reason in the log, if it can't be
+	// the panel as near a PSP's rate as it goes until term: the Brick's DSI at `lines` a frame (788: about 59.93 Hz); an H700's
+	// LCD controller's dots a line, within 1% (lines are left alone). False, with the reason in the log, if it can't be
 	bool matchRate(uint32_t lines = 788);
 
 	// the frame on the screen as RGB rows, read back from fb0
 	bool readShown(std::vector<uint8_t>& rgb, int& width, int& height);
-
-	// CPU-drawn pictures (the menu, the start page) between frames, at the panel's native size: fb0 in
-	// NextUI's mode, two pages of their own after ours, written then shown in turn. endPictures restores
-	// Deadstation's mode with its last frame (LastFrame), or with the next one (NextFrame, LastFrame without
-	// one yet); Stay leaves the last picture up, in NextUI's page too (through Deadstation's end).
-	enum class After { LastFrame, NextFrame, Stay };
-	bool beginPictures(int& width, int& height);
-	void showPicture(const uint32_t *bgra);
-	void endPictures(After after);
 
 	// before a frame is recorded into page: until it may be written (off the screen) and at most one
 	// frame waits to be shown
@@ -80,27 +75,31 @@ private:
 	void frameMode(uint32_t page);
 	void pan(uint32_t page);
 	void restoreMode();
+	bool matchBrickRate(uint32_t lines);
+	bool matchH700Rate();
+	// a page's first row in fb0
+	uint32_t rowOf(uint32_t page) const { return firstRow + page * pageRows; }
 
 	vk::Device device;
 	int fd = -1;
+	bool h700 = false;
 	// fb0 mapped uncached, as the display reads it: write() and read() go through a cached kernel
 	// mapping, which left parts of pictures stale on the screen
 	uint8_t *mapped = nullptr;
 	size_t mappedSize = 0;
 	fb_var_screeninfo var{};		// as found: NextUI's mode and page
-	fb_var_screeninfo mode{};		// Deadstation's
+	fb_var_screeninfo mode{};		// the frames'
 	uint32_t firstRow = 0;			// the first page's
+	uint32_t pageRows = 0;			// from one page's first row to the next's
+	uint32_t pages = MaxPages;
 	uint32_t lineLength = 0;		// fb0's, in bytes
 	std::atomic<int> shownPage { -1 };	// the page panned to last
-	uint32_t nativeLine = 0;		// fb0's line, in bytes, in NextUI's mode
-	uint32_t pictureRow = 0;		// the first picture page's, in NextUI's mode
-	uint32_t picturePage = 0;		// the one written next
-	bool pictures = false;			// between beginPictures and endPictures
-	bool pictureMode = false;		// fb0 in NextUI's mode for them
-	std::atomic<bool> modeAtFrame { false };	// to Deadstation's mode with the next frame shown
+	std::atomic<bool> modeAtFrame { false };	// to the frames' mode with the next frame shown
 	float refresh = 60.f;
-	bool rateChanged = false;		// matchRate changed the DSI's frame
+	bool rateChanged = false;		// matchRate changed the Brick's DSI frame
 	uint32_t gameFrame = 0;			// the frame register it set (lines << 16 | lines shown)
+	bool tconChanged = false;		// matchRate changed an H700's dots a line
+	uint32_t tconOwn = 0, tconSet = 0;	// the LCD controller's line register: fb0's timing, and as matchRate set it
 public:
 	// frames handed to the panel and not yet shown
 	uint64_t waiting();
@@ -123,7 +122,7 @@ private:
 	std::condition_variable changed;
 	std::deque<Frame> frames;		// queued, not shown yet
 	uint64_t queuedCount = 0;
-	uint64_t queuedFor[Pages] = {}, drawnFor[Pages] = {};
+	uint64_t queuedFor[MaxPages] = {}, drawnFor[MaxPages] = {};
 	uint64_t shownCount = 0;
 	bool stopping = false;
 	std::mutex cornersMutex;

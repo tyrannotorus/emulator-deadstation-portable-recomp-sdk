@@ -1,8 +1,8 @@
 # Deadstation Portable recomp SDK
 
 The runtime and port layer for Deadstation Portable's recomp modules. A recomp module is one PSP game's code translated ahead of
-time to C and compiled for the TrimUI Brick, run by Deadstation Portable in place of its emulator. Each module is its own
-repository, with this one as a submodule (`sdk/`).
+time to C and compiled for the TrimUI Brick and the Anbernic H700 handhelds (one executable), run by Deadstation Portable in
+place of its emulator. Each module is its own repository, with this one as a submodule (`sdk/`).
 
 The translator and the runtime's base are [Nakagawa Recomp](https://github.com/Jstar269/nakagawa-recomp). GPL-3.0-or-later.
 
@@ -19,7 +19,21 @@ The translator and the runtime's base are [Nakagawa Recomp](https://github.com/J
 3. **The disc is checked.** The manifest names the disc by its UMD ID; the game image the module builds from it on its first run
    must match the manifest's SHA-256.
 4. **Whatever a module lets the player choose is a setting declared in its manifest,** shown in Options.
-5. **Native.** Nothing simulated at run time that costs speed: the GE drawn on the Brick's GPU, sound mixed for the speaker.
+5. **Native.** Nothing simulated at run time that costs speed: the GE drawn on the handheld's GPU, sound mixed for the speaker.
+
+### The two handhelds
+
+- **Which:** NextUI's `$PLATFORM`, `tg5040` (the Brick) or `h700`; any other ends the module at the start. A module that plays on
+  both says so in its manifest, `platform = tg5040, h700` (none: the Brick only), and the store offers it on each.
+- **Vulkan:** no library linked. The Brick's `libvulkan.so.1` is opened at the start; on an H700 (no loader) the driver Deadstation
+  Portable names in `DEADSTATION_PORTABLE_VULKAN_DRIVER` (its malisx2, 1.4.1 or newer), spoken to directly. Nakagawa's GE
+  renderer calls its functions through pointers of the same names (`runtime/brick/vk_fns.h`).
+- **Screen:** frames in pages of fb0. The Brick's from page 16, at 1024x768; an H700's after NextUI's two pages (where Deadstation
+  Portable draws its menu over the game), at the screen's own size, spaced to the driver's alignment (three pages on an RG SP,
+  four elsewhere), the game's picture in the 4:3 middle (640x480). A portrait screen (the RG28XX) ends the run with that error.
+  The panel as near the PSP's 59.94 Hz as it goes: the Brick's DSI 788 lines a frame, an H700's dots a line within 1%.
+- **Pad:** the device's own codes (the Brick's `TRIMUI Player1`, an H700's `ANBERNIC-keys`), L3 and R3 by either name (the Brick's
+  FN1 and FN2); an H700's left stick, where it has one, is the PSP's nub.
 
 ### Layout
 
@@ -28,7 +42,7 @@ The translator and the runtime's base are [Nakagawa Recomp](https://github.com/J
   applied by `tools/prepare-nakagawa.sh`.
 - `cmake/nakagawa.cmake`: the runtime as a static library with this SDK's backends, and a game linked against it.
 - `runtime/`: the SDK's own runtime parts: HLE handlers Nakagawa hasn't got (`hle_sdk.c`), the GE worker, the game image builder,
-  and the Brick's backend (`brick/`: Vulkan presenter, panel, ALSA sound, pad, the link to Deadstation Portable).
+  and the handheld's backend (`brick/`: Vulkan presenter, panel, ALSA sound, pad, the link to Deadstation Portable).
 - `tools/`: `prepare-game.sh` (a disc to translated C), `promote_registers.py` (guest registers into C locals), `chdcd2iso.c` (a
   CD-type CHD of a PSP disc back to its ISO), `chdsha1.c`, `psp_iso.py`, `toolchain/tg5040.cmake`.
 

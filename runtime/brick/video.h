@@ -47,7 +47,7 @@ public:
 	enum class Format { RGB565, XRGB8888 };
 
 	~Video() { term(); }
-	// native: fb0 at the panel's size (1024 x 768); smooth: the frame filtered as it is scaled; the largest
+	// native: fb0 at the screen's own size (the Brick's 1024 x 768; an H700's always); smooth: the frame filtered as it is scaled; the largest
 	// frame it takes (the emulator's: 1024 x 512; a recomp module's at 2x: up to 1280 x 1024)
 	// layered: pages with a depth attachment, for a layer (setLayer)
 	bool init(bool native, bool smooth, std::string& error, uint32_t maxWidth = 1024, uint32_t maxHeight = 512,
@@ -186,7 +186,8 @@ private:
 	vk::UniqueSampler sampler;
 	vk::UniqueDescriptorPool descriptorPool;
 	vk::UniqueCommandPool commandPool;
-	Page pages[Panel::Pages];
+	Page pages[Panel::MaxPages];
+	uint32_t pageCount = 0;		// the panel's (Panel::pageCount)
 	uint32_t next = 0;
 	Format textureFormat = Format::RGB565;
 	bool texturesMade = false;

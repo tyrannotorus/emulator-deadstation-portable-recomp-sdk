@@ -5,10 +5,17 @@
 #include "frame_exact_frag.h"
 #include "frame_vert.h"
 
+#include "device.h"
+
 #include <algorithm>
 #include <chrono>
 #include <mutex>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+
+// the GE renderer's functions, from this driver (vk_fns.h)
+extern "C" int brick_vk_load(void *instance, void *device, void *get_instance_proc_addr);
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -70,12 +77,43 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 	this->layered = layered;
 	try
 	{
-		static vk::detail::DynamicLoader loader;
-		auto getInstanceProcAddr = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
-		if (getInstanceProcAddr == nullptr)
+		// the driver: the one Deadstation Portable names (an H700's, which has no Vulkan loader: the driver's own library,
+		// spoken to as a loader would), else the system's loader (the Brick's libvulkan.so.1)
+		PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;
+		const char *driver = getenv("DEADSTATION_PORTABLE_VULKAN_DRIVER");
+		if (driver != nullptr && driver[0] != '\0')
 		{
-			error = "no vkGetInstanceProcAddr";
+			void *lib = dlopen(driver, RTLD_NOW | RTLD_LOCAL);
+			if (lib == nullptr)
+			{
+				error = std::string("Vulkan: ") + dlerror();
+				return false;
+			}
+			using Negotiate = VkResult (VKAPI_PTR *)(uint32_t *);
+			const auto negotiate = reinterpret_cast<Negotiate>(dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion"));
+			getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vk_icdGetInstanceProcAddr"));
+			uint32_t version = 5;
+			if (negotiate == nullptr || getInstanceProcAddr == nullptr || negotiate(&version) != VK_SUCCESS)
+			{
+				error = std::string("Vulkan: ") + driver + " is not a Vulkan driver";
+				return false;
+			}
+			DS_LOG("Vulkan: %s, driver interface %u", driver, version);
+		}
+		else if (brick_device() == BRICK_DEVICE_H700)
+		{
+			error = "Vulkan: Deadstation Portable named no driver (DEADSTATION_PORTABLE_VULKAN_DRIVER)";
 			return false;
+		}
+		else
+		{
+			static vk::detail::DynamicLoader loader;
+			getInstanceProcAddr = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+			if (getInstanceProcAddr == nullptr)
+			{
+				error = "no vkGetInstanceProcAddr";
+				return false;
+			}
 		}
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(getInstanceProcAddr);
 		instanceProcAddr = getInstanceProcAddr;
@@ -135,10 +173,16 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			deviceInfo.pNext = &orderFeatures;
 		device = physicalDevice.createDeviceUnique(deviceInfo);
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+		if (!brick_vk_load((void *)(VkInstance)*instance, (void *)(VkDevice)*device, (void *)getInstanceProcAddr))
+		{
+			error = "Vulkan: the driver lacks a function the GE's renderer calls";
+			return false;
+		}
 		queue = device->getQueue(queueFamily, 0);
 
 		if (!screen.init(*device, native, error, smallWidth))
 			return false;
+		pageCount = screen.pageCount();
 		const vk::Extent2D extent = screen.extent();
 
 		// into a page, written out for the display engine to read once the fence has signalled
@@ -188,25 +232,25 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 		sampler = device->createSamplerUnique(vk::SamplerCreateInfo(vk::SamplerCreateFlags(), filter, filter,
 				vk::SamplerMipmapMode::eNearest, vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge,
 				vk::SamplerAddressMode::eClampToEdge));
-		vk::DescriptorPoolSize poolSize(vk::DescriptorType::eCombinedImageSampler, 2 * Panel::Pages);
-		descriptorPool = device->createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlags(), 2 * Panel::Pages, poolSize));
+		vk::DescriptorPoolSize poolSize(vk::DescriptorType::eCombinedImageSampler, 2 * pageCount);
+		descriptorPool = device->createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlags(), 2 * pageCount, poolSize));
 		commandPool = device->createCommandPoolUnique(vk::CommandPoolCreateInfo(vk::CommandPoolCreateFlagBits::eResetCommandBuffer, queueFamily));
 		if (getenv("DEADSTATION_PERF") != nullptr && physicalDevice.getQueueFamilyProperties()[queueFamily].timestampValidBits > 0)
 		{
 			timestampPeriod = physicalDevice.getProperties().limits.timestampPeriod;
 			timestamps = device->createQueryPoolUnique(vk::QueryPoolCreateInfo(vk::QueryPoolCreateFlags(), vk::QueryType::eTimestamp,
-					Panel::Pages * 3));
+					pageCount * 3));
 		}
 
-		std::vector<vk::DescriptorSetLayout> layouts(2 * Panel::Pages, *setLayout);
+		std::vector<vk::DescriptorSetLayout> layouts(2 * pageCount, *setLayout);
 		const auto sets = device->allocateDescriptorSets(vk::DescriptorSetAllocateInfo(*descriptorPool, layouts));
-		auto commands = device->allocateCommandBuffersUnique(vk::CommandBufferAllocateInfo(*commandPool, vk::CommandBufferLevel::ePrimary, Panel::Pages));
+		auto commands = device->allocateCommandBuffersUnique(vk::CommandBufferAllocateInfo(*commandPool, vk::CommandBufferLevel::ePrimary, pageCount));
 		const vk::DeviceSize stagingSize = (vk::DeviceSize)TexWidth * TexHeight * 4;
-		for (uint32_t i = 0; i < Panel::Pages; i++)
+		for (uint32_t i = 0; i < pageCount; i++)
 		{
 			Page& p = pages[i];
 			p.set = sets[i];
-			p.externalSet = sets[Panel::Pages + i];
+			p.externalSet = sets[pageCount + i];
 			p.externalView = VK_NULL_HANDLE;
 			p.commands = std::move(commands[i]);
 			p.fence = device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled));
@@ -257,8 +301,9 @@ void Video::makeTextures(Format format)
 	if (texturesMade)
 		device->waitIdle();
 	const vk::Format vkFormat = format == Format::RGB565 ? vk::Format::eR5G6B5UnormPack16 : vk::Format::eB8G8R8A8Unorm;
-	for (Page& p : pages)
+	for (uint32_t i = 0; i < pageCount; i++)
 	{
+		Page& p = pages[i];
 		p.textureView.reset();
 		p.texture.reset();
 		p.textureMemory.reset();
@@ -420,7 +465,7 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 	if (external == nullptr && format != textureFormat)
 		makeTextures(format);
 	const uint32_t i = next;
-	next = (next + 1) % Panel::Pages;
+	next = (next + 1) % pageCount;
 	lastPageGiven = i;
 	Page& p = pages[i];
 	const auto waitFrom = std::chrono::steady_clock::now();
@@ -563,7 +608,7 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 
 VideoLayer::Target Video::layerTarget() const
 {
-	return { physicalDevice, *device, *renderPass, *setLayout, screen.extent(), Panel::Pages };
+	return { physicalDevice, *device, *renderPass, *setLayout, screen.extent(), pageCount };
 }
 
 bool Video::lastFrame(std::vector<uint8_t>& rgb, int& width, int& height) const

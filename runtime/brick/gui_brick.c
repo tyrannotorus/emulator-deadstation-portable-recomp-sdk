@@ -1,9 +1,11 @@
-/* The Brick's screen and pad for Nakagawa's runtime: its gui.c (the portable variant) stays, and the calls the rest of the runtime
- * makes into it are taken here (the link's --wrap): a presented PSP framebuffer goes to the screen (brickvk.cpp: the GE's GPU target,
- * or the guest's VRAM as pixels when the GE didn't draw it), the buttons come from the pad (evdev, "TRIMUI Player1"), and SIGTERM
- * quits. */
+/* The handheld's screen and pad for Nakagawa's runtime (the Brick's, an H700's: device.h): its gui.c (the portable variant) stays,
+ * and the calls the rest of the runtime makes into it are taken here (the link's --wrap): a presented PSP framebuffer goes to the
+ * screen (brickvk.cpp: the GE's GPU target, or the guest's VRAM as pixels when the GE didn't draw it), the buttons and the nub come
+ * from the pad (evdev), and SIGTERM quits. */
 #include "recomp.h"
 #include "gpu_sdl3vk/ge_gpu.h"
+#include "device.h"
+#include <math.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -23,6 +25,7 @@
 int __real_gui_on(void);
 
 static atomic_uint s_buttons;
+static atomic_uint s_nub = 128u | 128u << 8;	/* the PSP's analog nub: x | y << 8, 128 the middle, y down */
 static atomic_int s_quit;
 static uint16_t s_cpu_frame[480 * 272];
 
@@ -38,7 +41,24 @@ void brick_video_frame(const void *data, unsigned width, unsigned height, size_t
 enum { P_SELECT = 0x1, P_START = 0x8, P_UP = 0x10, P_RIGHT = 0x20, P_DOWN = 0x40, P_LEFT = 0x80, P_L = 0x100, P_R = 0x200,
 	P_TRIANGLE = 0x1000, P_CIRCLE = 0x2000, P_CROSS = 0x4000, P_SQUARE = 0x8000 };
 
-static int open_pad(void)
+/* A handheld's pad, buttons by their evdev codes as labelled on the device (NextUI's own CODE_*; Deadstation Portable's
+ * ui/src/host.cpp has the same table), the d-pad on the hat */
+struct handheld {
+	const char *pad;	/* its input device, by name */
+	int a, b, x, y, l1, r1, select, start, l3, r3;
+	int l2, r2;		/* L2 and R2 as keys, or -1: */
+	int l2_axis, r2_axis;	/* as axes, positive while pressed, or -1 */
+	int stick_x, stick_y;	/* the left stick's axes (right and down positive), or -1 for none */
+};
+/* the Brick: trimui_inputd's pad, its L3 and R3 labelled FN1 and FN2 */
+static const struct handheld s_brick = { "TRIMUI Player1", BTN_EAST, BTN_SOUTH, BTN_WEST, BTN_NORTH, BTN_TL, BTN_TR, BTN_SELECT,
+	BTN_START, BTN_THUMBL, BTN_THUMBR, -1, -1, ABS_Z, ABS_RZ, -1, -1 };
+/* an H700 handheld: the gpio pad's codes are named other than its buttons (BTN_SOUTH is A, BTN_C Y, BTN_SELECT L2...); the
+ * left stick, where it has one (an RG40XXH's), on the same device */
+static const struct handheld s_h700 = { "ANBERNIC-keys", BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_C, BTN_WEST, BTN_Z, BTN_TL, BTN_TR,
+	BTN_TR2, BTN_MODE, BTN_SELECT, BTN_START, -1, -1, ABS_Z, ABS_RX };
+
+static int open_pad(const char *wanted)
 {
 	DIR *dir = opendir("/sys/class/input");
 	struct dirent *e;
@@ -53,7 +73,8 @@ static int open_pad(void)
 		if (!fgets(name, sizeof name, f))
 			name[0] = '\0';
 		fclose(f);
-		if (strncmp(name, "TRIMUI Player1", 14) == 0) {
+		name[strcspn(name, "\n")] = '\0';
+		if (strcmp(name, wanted) == 0) {
 			snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
 			closedir(dir);
 			return open(path, O_RDONLY);
@@ -64,8 +85,8 @@ static int open_pad(void)
 	return -1;
 }
 
-/* The pad's inputs by the labels on the Brick (Deadstation Portable's names: its host.cpp pressedInput) and the PSP buttons each
- * gives. Deadstation says which inputs a PSP button is on (control.<key> = inputs, comma separated, or NONE: module.cfg's control
+/* The pad's inputs by the labels on the handheld (Deadstation Portable's names: its host.cpp pressedInput; L3 and R3 are the
+ * Brick's FN1 and FN2) and the PSP buttons each gives. Deadstation says which inputs a PSP button is on (control.<key> = inputs, comma separated, or NONE: module.cfg's control
  * lines, the player's from its Controls page), at the start and at once while the game plays (brick_control_set) */
 enum { IN_A, IN_B, IN_X, IN_Y, IN_L1, IN_R1, IN_L2, IN_R2, IN_SELECT, IN_START, IN_FN1, IN_FN2, IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT,
 	IN_COUNT };
@@ -103,8 +124,13 @@ void brick_control_set(const char *key, const char *inputs)
 		for (int i = 0; i < IN_COUNT; i++)
 			if (strcmp(name, s_input_names[i]) == 0)
 				found = i;
+		/* L3 and R3 by either name: an H700's labels, the Brick's FN1 and FN2 */
+		if (strcmp(name, "L3") == 0)
+			found = IN_FN1;
+		else if (strcmp(name, "R3") == 0)
+			found = IN_FN2;
 		if (found < 0)
-			fprintf(stderr, "brick: control.%s: no input \"%s\" on the Brick: not bound\n", key, name);
+			fprintf(stderr, "brick: control.%s: no input \"%s\" on this handheld: not bound\n", key, name);
 		else
 			on |= 1u << found;
 	}
@@ -116,41 +142,77 @@ void brick_control_set(const char *key, const char *inputs)
 }
 
 void brick_affinity(int core);
+/* an axis's reach either side of its middle, by the device; 0 without it */
+static float axis_reach(int fd, int code)
+{
+	struct input_absinfo info;
+	if (code < 0 || ioctl(fd, EVIOCGABS(code), &info) != 0)
+		return 0.0f;
+	const int lo = info.minimum < 0 ? -info.minimum : info.minimum, hi = info.maximum < 0 ? -info.maximum : info.maximum;
+	return (float)(lo > hi ? lo : hi);
+}
+
+/* The stick as the nub, as Deadstation Portable's emulator plays it (PPSSPP's defaults: ConvertAnalogStick): a dead zone of 0.15
+ * on the larger axis, then 1.1 times, so a stick short of its reach still reaches the nub's edge. x and y -1 to 1, down positive. */
+static unsigned stick_as_nub(float x, float y)
+{
+	const float dead = 0.15f, sensitivity = 1.1f;
+	const float norm = fmaxf(fabsf(x), fabsf(y));
+	if (norm <= dead)
+		x = y = 0.0f;
+	else {
+		const float mapped = fminf((norm - dead) / (1.0f - dead) * sensitivity, 1.0f);
+		x = x / norm * mapped;
+		y = y / norm * mapped;
+	}
+	const float nx = ceilf(x * 127.5f + 127.5f), ny = ceilf(y * 127.5f + 127.5f);
+	return (unsigned)fminf(fmaxf(nx, 0.0f), 255.0f) | (unsigned)fminf(fmaxf(ny, 0.0f), 255.0f) << 8;
+}
+
 static void *pad_thread(void *arg)
 {
 	brick_affinity(0);
-	(void)arg;
-	int fd = open_pad();
+	const struct handheld *h = arg;
+	int fd = open_pad(h->pad);
 	if (fd < 0) {
-		fprintf(stderr, "brick: no pad (TRIMUI Player1)\n");
+		fprintf(stderr, "brick: no pad (%s)\n", h->pad);
 		return NULL;
 	}
+	const float reach_x = axis_reach(fd, h->stick_x), reach_y = axis_reach(fd, h->stick_y);
+	const int stick = reach_x > 0.0f && reach_y > 0.0f;
+	fprintf(stderr, "brick: pad %s%s\n", h->pad, stick ? ", its left stick the nub" : "");
+	int stick_x = 0, stick_y = 0;
 	unsigned held = 0;	/* the inputs down (bits by IN_) */
 	struct input_event ev;
 	while (read(fd, &ev, sizeof ev) == sizeof ev) {
 		if (ev.type == EV_KEY) {
-			int in = -1;
-			switch (ev.code) {
-			case BTN_EAST: in = IN_A; break;
-			case BTN_SOUTH: in = IN_B; break;
-			case BTN_WEST: in = IN_X; break;
-			case BTN_NORTH: in = IN_Y; break;
-			case BTN_TL: in = IN_L1; break;
-			case BTN_TR: in = IN_R1; break;
-			case BTN_SELECT: in = IN_SELECT; break;
-			case BTN_START: in = IN_START; break;
-			case BTN_THUMBL: in = IN_FN1; break;
-			case BTN_THUMBR: in = IN_FN2; break;
-			}
+			const int c = ev.code;
+			const int in = c == h->a ? IN_A : c == h->b ? IN_B : c == h->x ? IN_X : c == h->y ? IN_Y : c == h->l1 ? IN_L1
+					: c == h->r1 ? IN_R1 : c == h->l2 ? IN_L2 : c == h->r2 ? IN_R2 : c == h->select ? IN_SELECT
+					: c == h->start ? IN_START : c == h->l3 ? IN_FN1 : c == h->r3 ? IN_FN2 : -1;
 			if (in >= 0)
 				held = ev.value ? held | 1u << in : held & ~(1u << in);
 		} else if (ev.type == EV_ABS && ev.code == ABS_HAT0X) {
 			held = (held & ~(1u << IN_LEFT | 1u << IN_RIGHT)) | (ev.value < 0 ? 1u << IN_LEFT : ev.value > 0 ? 1u << IN_RIGHT : 0u);
 		} else if (ev.type == EV_ABS && ev.code == ABS_HAT0Y) {
 			held = (held & ~(1u << IN_UP | 1u << IN_DOWN)) | (ev.value < 0 ? 1u << IN_UP : ev.value > 0 ? 1u << IN_DOWN : 0u);
-		} else if (ev.type == EV_ABS && (ev.code == ABS_Z || ev.code == ABS_RZ)) {
-			const unsigned b = 1u << (ev.code == ABS_Z ? IN_L2 : IN_R2);
+		} else if (ev.type == EV_ABS && (ev.code == h->l2_axis || ev.code == h->r2_axis)) {
+			const unsigned b = 1u << (ev.code == h->l2_axis ? IN_L2 : IN_R2);
 			held = ev.value > 0 ? held | b : held & ~b;
+		} else if (ev.type == EV_ABS && stick && (ev.code == h->stick_x || ev.code == h->stick_y)) {
+			if (ev.code == h->stick_x)
+				stick_x = ev.value;
+			else
+				stick_y = ev.value;
+			const float x = fminf(fmaxf((float)stick_x / reach_x, -1.0f), 1.0f), y = fminf(fmaxf((float)stick_y / reach_y, -1.0f), 1.0f);
+			const unsigned nub = stick_as_nub(x, y);
+			static int padlog = -1;	/* (dev) DSP_PADLOG=1 */
+			if (padlog < 0)
+				padlog = getenv("DSP_PADLOG") != NULL;
+			if (padlog && nub != atomic_load(&s_nub))
+				fprintf(stderr, "brick: stick %d %d: nub %u %u\n", stick_x, stick_y, nub & 255u, nub >> 8);
+			atomic_store(&s_nub, nub);
+			continue;
 		}
 		unsigned buttons = 0;
 		for (int i = 0; i < IN_COUNT; i++)
@@ -205,15 +267,24 @@ static void brick_init(void)
 	if (done)
 		return;
 	done = 1;
+	/* a handheld this plays on, a screen: else the module ends here, its reason in the log, and Deadstation Portable says so */
+	const int device = brick_device();
+	if (device == BRICK_DEVICE_NONE) {
+		const char *platform = getenv("PLATFORM");
+		fprintf(stderr, "brick: PLATFORM=%s is not a handheld this plays on (tg5040, h700)\n", platform ? platform : "(none)");
+		fflush(stderr);
+		_exit(4);
+	}
 	brick_affinity(2);	/* the game's thread (affinity.c) */
 	brick_prof_start();
 	signal(SIGTERM, on_term);
 	pthread_t t;
-	pthread_create(&t, NULL, pad_thread, NULL);
+	pthread_create(&t, NULL, pad_thread, (void *)(device == BRICK_DEVICE_H700 ? &s_h700 : &s_brick));
 	pthread_detach(t);
 	if (!brick_video_init()) {
-		fprintf(stderr, "brick: no screen (Vulkan, fb0)\n");
-		return;
+		fprintf(stderr, "brick: no screen (Vulkan, fb0): the module ends\n");
+		fflush(stderr);
+		_exit(4);
 	}
 	/* the GE drawn by the GPU (ge_gpu.c), unless DEADSTATION_RECOMP_SOFTWARE_GE is set (the runtime's own rasterizer) */
 	const char *soft = getenv("DEADSTATION_RECOMP_SOFTWARE_GE");
@@ -353,7 +424,12 @@ int __wrap_gui_present(uint32_t fbaddr, int fmt, uint32_t stride)
 }
 
 uint32_t __wrap_gui_buttons(void) { return atomic_load(&s_buttons); }
-void __wrap_gui_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = 128; if (ly) *ly = 128; }
+void __wrap_gui_analog(uint8_t *lx, uint8_t *ly)
+{
+	const unsigned nub = atomic_load(&s_nub);
+	if (lx) *lx = (uint8_t)(nub & 255u);
+	if (ly) *ly = (uint8_t)(nub >> 8);
+}
 int __wrap_gui_pad_present(void) { return 1; }
 int __wrap_gui_quit_requested(void) { return atomic_load(&s_quit) || brick_host_quit(); }
 int __wrap_gui_stop_requested(void) { return atomic_load(&s_quit) || brick_host_quit(); }

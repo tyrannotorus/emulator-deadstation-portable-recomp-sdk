@@ -55,6 +55,9 @@ endforeach()
 # -fno-stack-protector: the host clang protects the stack by default (__SSP_STRONG__): a canary stored and checked in every function
 # with a local array, every translated VFPU body among them, at every guest call
 set(NK_COMMON_FLAGS -fno-strict-aliasing -ffp-contract=off -fno-pie -fno-stack-protector)
+# no path of the build machine in the binary (__FILE__ in asserts, the bundled libraries' own): the module's folder, the SDK's
+# within it, as "."
+add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
 # libchdr (BSD-3-Clause, Nakagawa's third_party): the disc read straight from the player's CHD (patches/nakagawa/0002)
 set(NK_CHDR_SOURCES
     src/libchdr_bitstream.c src/libchdr_cdrom.c src/libchdr_chd.c src/libchdr_codec_avhuff.c src/libchdr_codec_cdfl.c
@@ -96,7 +99,8 @@ function(nakagawa_add_runtime target)
         endif()
         # the GE drawn on the Brick's GPU: Nakagawa's Vulkan backend (gpu_sdl3vk/ge_gpu.c) on the presenter's device
         # (runtime/brick/brickvk.cpp, video.cpp, panel.cpp: fb0's pages)
-        list(APPEND _rt "${NK_DIR}/src/rt/gui.c" "${NK_SDK_DIR}/runtime/brick/gui_brick.c" "${NK_SDK_DIR}/runtime/brick/sdl3_shim.c"
+        list(APPEND _rt "${NK_DIR}/src/rt/gui.c" "${NK_SDK_DIR}/runtime/brick/gui_brick.c" "${NK_SDK_DIR}/runtime/brick/device.c"
+                "${NK_SDK_DIR}/runtime/brick/vk_fns.c" "${NK_SDK_DIR}/runtime/brick/sdl3_shim.c"
                 "${NK_SDK_DIR}/runtime/brick/audio_alsa.c" "${NK_SDK_DIR}/runtime/brick/prof.c" "${NK_SDK_DIR}/runtime/brick/ioctl_count.c" "${NK_SDK_DIR}/runtime/brick/host_link.c" "${NK_SDK_DIR}/runtime/brick/affinity.c" "${NK_SDK_DIR}/runtime/image_build.c"
                 ${NK_PSP_CRYPTO_SOURCES} "${NK_SDK_DIR}/runtime/ge_worker.c" "${NK_DIR}/src/rt/gpu_sdl3vk/ge_gpu.c" "${NK_DIR}/src/rt/gpu_sdl3vk/tex_scale.c"
                 "${NK_DIR}/src/rt/gpu_sdl3vk/ace_hud.c" "${NK_DIR}/third_party/xbrz/xbrz.c")
@@ -113,6 +117,8 @@ function(nakagawa_add_runtime target)
                     "${NK_SDK_DIR}/runtime/brick/shaders/${_shader}" DEPENDS "${NK_SDK_DIR}/runtime/brick/shaders/${_shader}")
             list(APPEND _spv "${_out}")
         endforeach()
+        # the GE's Vulkan functions are pointers loaded from the driver at the start (vk_fns.h): no Vulkan library is linked
+        set_source_files_properties("${NK_DIR}/src/rt/gpu_sdl3vk/ge_gpu.c" PROPERTIES COMPILE_OPTIONS "-include;${NK_SDK_DIR}/runtime/brick/vk_fns.h")
         set(_cxx "${NK_SDK_DIR}/runtime/brick/brickvk.cpp" "${NK_SDK_DIR}/runtime/brick/video.cpp" "${NK_SDK_DIR}/runtime/brick/panel.cpp")
         list(APPEND _rt ${_cxx} ${_spv})
         set_source_files_properties(${_cxx} PROPERTIES COMPILE_OPTIONS "-std=c++17;-O2;-include;${NK_SDK_DIR}/runtime/brick/vk.h"
@@ -149,11 +155,10 @@ function(nakagawa_add_runtime target)
         target_link_libraries(${target} PUBLIC PkgConfig::NK_SDL3)
     else()
         target_include_directories(${target} SYSTEM PUBLIC "${CMAKE_BINARY_DIR}/sdl3-headers" "${CMAKE_BINARY_DIR}/vulkan-headers")
-        # the Brick's own Vulkan loader (adb pull /usr/lib/libvulkan.so.1 into NK_BRICK_LIBS): ge_gpu.c calls Vulkan directly
-        if(NOT EXISTS "${NK_BRICK_LIBS}/libvulkan.so")
-            message(FATAL_ERROR "NK_BRICK_LIBS: a folder with the Brick's libvulkan.so (adb pull /usr/lib/libvulkan.so.1)")
-        endif()
-        target_link_libraries(${target} PUBLIC "${NK_BRICK_LIBS}/libvulkan.so" asound stdc++)
+        # no Vulkan library: the driver is opened at the start (the Brick's libvulkan.so.1, the one Deadstation Portable names on an
+        # H700: video.cpp), the GE's functions loaded from it (vk_fns.h); no prototypes anywhere, so none is called unloaded
+        target_compile_definitions(${target} PUBLIC VK_NO_PROTOTYPES)
+        target_link_libraries(${target} PUBLIC asound stdc++)
         # (dev) runtime/brick/ioctl_count.c: the driver's ioctl calls come to the executable's (DSP_IOCTLCOUNT=1)
         target_link_options(${target} INTERFACE -Wl,--export-dynamic-symbol=ioctl)
         target_link_options(${target} INTERFACE -Wl,--wrap=main -Wl,--wrap=gui_on -Wl,--wrap=gui_present -Wl,--wrap=gui_buttons -Wl,--wrap=gui_analog
