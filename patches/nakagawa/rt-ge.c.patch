@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge.c b/src/rt/ge.c
-index daf2aead..d158f1df 100644
+index daf2aead..4b4624dd 100644
 --- a/src/rt/ge.c
 +++ b/src/rt/ge.c
 @@ -175,7 +175,17 @@ enum {
@@ -1204,7 +1204,7 @@ index daf2aead..d158f1df 100644
          switch (cmd) {
              case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
              /* Immediate-mode vertex registers. Only VAP submits; the other nine
-@@ -7558,3 +8437,700 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
+@@ -7558,3 +8437,708 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
      return !ge_vram_cli_bad_read;
  }
  #endif /* SR_GE_VRAM_DECODER_CLI */
@@ -1234,18 +1234,21 @@ index daf2aead..d158f1df 100644
 +typedef struct { uint32_t a, b; } SplitWord2;
 +typedef struct { uint32_t fb; int x0, x1; GeVtx v[3]; int persp; } SplitWing;
 +typedef struct { void (*fn)(const void *); uint32_t frame_end; } SplitPost;
-+typedef struct { float box[4]; uint32_t ntri, nrefs, first, param; uint64_t lo[2], end[2]; } SplitTnlR;
++typedef struct { float box[4]; uint32_t ntri, nrefs, first, param, corner; uint64_t lo[3], end[3]; } SplitTnlR;
 +
 +/* the renderer's T&L ring (ge_gpu.c): the front writes a PRIM's record, raw vertices, corners and indices there, the
-+ * GPU reads them, and the back only appends the draw. Region 0 the indices, region 1 the rest, each from its own base; positions are
-+ * running byte counts. The front writes only (the mapping is write-combined). */
-+int gegpu_ring_get(uint8_t **map, uint32_t *idx_bytes, uint32_t *data_bytes, uint32_t *ubo_align) __attribute__((weak));
++ * GPU reads them, and the back only appends the draw. Region 0 the indices, region 1 the records and raw vertices, region 2 the
++ * corners, each from its own base; positions are running byte counts. The corners apart: a draw's indices then span its own
++ * corners only, so a GPU that runs the vertex shader over the index range [min, max] (the H700's Mali) runs it for nothing else.
++ * The front writes only (the mapping is write-combined). */
++int gegpu_ring_get(uint8_t **map, uint32_t *idx_bytes, uint32_t *data_bytes, uint32_t *corner_bytes, uint32_t *ubo_align)
++    __attribute__((weak));
 +uint64_t gegpu_ring_free(int g) __attribute__((weak));
 +void gegpu_ring_room(void) __attribute__((weak));
 +static uint8_t *s_rg_map;
-+static uint32_t s_rg_size[2], s_rg_base[2], s_rg_align;
++static uint32_t s_rg_size[3], s_rg_base[3], s_rg_align;
 +static int s_rg_on = -1;
-+static uint64_t s_rg_w[2];
++static uint64_t s_rg_w[3];
 +static uint64_t s_rg_par_pos;
 +static uint32_t s_rg_par_id;
 +static int s_rg_par_valid;
@@ -1536,10 +1539,9 @@ index daf2aead..d158f1df 100644
 +    }
 +    if (rawpos < lo1) lo1 = rawpos;
 +    /* the corners (psp_tnl.vert's vertex input: the vertex's byte offset in the ring, a record index it no longer reads) */
-+    const uint64_t cpos = rg_alloc(1, nr * 8u, 8u);
-+    if (cpos < lo1) lo1 = cpos;
++    const uint64_t cpos = rg_alloc(2, nr * 8u, 8u);
 +    {
-+        uint32_t *c = rg_ptr(1, cpos);
++        uint32_t *c = rg_ptr(2, cpos);
 +        const uint32_t roff = s_rg_base[1] + (uint32_t)(rawpos % s_rg_size[1]);
 +        if (p->vtx_off)
 +            for (uint32_t u = 0; u < nr; u++) { c[2u * u] = roff + p->vtx_off[u]; c[2u * u + 1u] = 0u; }
@@ -1552,7 +1554,7 @@ index daf2aead..d158f1df 100644
 +    const uint64_t ipos = rg_alloc(0, nv * 4u, 4u);
 +    {
 +        uint32_t *ix = rg_ptr(0, ipos);
-+        const uint32_t cb = rg_off(1, cpos) / 8u;
++        const uint32_t cb = rg_off(2, cpos) / 8u;
 +        const uint32_t *t = p->tri;
 +        for (uint32_t k = 0; k < nv; k++) ix[k] = cb + t[k];
 +    }
@@ -1562,22 +1564,27 @@ index daf2aead..d158f1df 100644
 +    r->nrefs = nr;
 +    r->first = rg_off(0, ipos) / 4u;
 +    r->param = rg_off(1, s_rg_par_pos);
++    r->corner = rg_off(2, cpos) / 8u;
 +    r->lo[0] = ipos;
 +    r->lo[1] = lo1;
++    r->lo[2] = cpos;
 +    r->end[0] = s_rg_w[0];
 +    r->end[1] = s_rg_w[1];
++    r->end[2] = s_rg_w[2];
 +    split_commit();
 +    return 1;
 +}
 +
 +static int split_tnl(const GeTnlPrim *p) {
 +    if (s_rg_on < 0) {
-+        uint32_t ib = 0, db = 0;
-+        s_rg_on = gegpu_ring_get && gegpu_ring_free && gegpu_ring_room && gegpu_ring_get(&s_rg_map, &ib, &db, &s_rg_align);
++        uint32_t ib = 0, db = 0, cb = 0;
++        s_rg_on = gegpu_ring_get && gegpu_ring_free && gegpu_ring_room && gegpu_ring_get(&s_rg_map, &ib, &db, &cb, &s_rg_align);
 +        s_rg_size[0] = ib;
 +        s_rg_size[1] = db;
++        s_rg_size[2] = cb;
 +        s_rg_base[0] = 0u;
 +        s_rg_base[1] = ib;
++        s_rg_base[2] = ib + db;
 +    }
 +    if (s_rg_on) return split_tnl_ring(p);
 +    split_state();
@@ -1780,6 +1787,7 @@ index daf2aead..d158f1df 100644
 +        p.ring = 1;
 +        p.ring_first = r->first;
 +        p.ring_param = r->param;
++        p.ring_corner = r->corner;
 +        memcpy(p.ring_lo, r->lo, sizeof p.ring_lo);
 +        memcpy(p.ring_end, r->end, sizeof p.ring_end);
 +        if (!s_real->tnl_prim(&p)) split_declined("a T&L PRIM");
