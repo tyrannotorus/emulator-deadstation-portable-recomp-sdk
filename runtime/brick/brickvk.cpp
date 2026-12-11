@@ -1,10 +1,11 @@
-// The Brick's Vulkan for Nakagawa's GE (gpu_sdl3vk/ge_gpu.c): its three calls into an SDL3 window (sdl3vk.h) answered by the
+// The handheld's Vulkan for Nakagawa's GE (gpu_sdl3vk/ge_gpu.c): its three calls into an SDL3 window (sdl3vk.h) answered by the
 // presenter (video.h, panel.h: fb0's pages, no window). The device is the presenter's; a GE frame is copied into an image of the
 // presenter's own (the GE's target stays in the layout it left it in) and drawn onto the next page, the PSP's picture letterboxed
 // until the game draws 4:3 itself. A frame the GE didn't draw (gegpu_present: not resident) comes as pixels (brick_video_frame).
 #include "video.h"
 #include "log.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -67,14 +68,16 @@ bool makeCopy(Copy& c, uint32_t w, uint32_t h)
 	return true;
 }
 
-// the PSP's 480 x 272 (or that times the GE's scale) letterboxed on the page
+// the game's picture (Vert+'s 480 x 360, the PSP's 480 x 272, or that times the GE's scale) in the 4:3 middle of the page (the
+// Brick's whole 1024 x 768, an H700's 640 x 480: all of an RG40XXH's, the middle of an RG SP's 720 x 480), letterboxed in it
 void letterbox(uint32_t w, uint32_t h)
 {
-	const uint32_t pw = 1024, ph = 768;
-	uint32_t dw = pw, dh = (uint32_t)((uint64_t)pw * h / w);
-	if (dh > ph)
-		dh = ph, dw = (uint32_t)((uint64_t)ph * w / h);
-	video.setPicture((pw - dw) / 2, (ph - dh) / 2, dw, dh);
+	const vk::Extent2D page = video.panel().extent();
+	const uint32_t aw = std::min(page.width, page.height * 4 / 3), ah = aw * 3 / 4;
+	uint32_t dw = aw, dh = (uint32_t)((uint64_t)aw * h / w);
+	if (dh > ah)
+		dh = ah, dw = (uint32_t)((uint64_t)ah * w / h);
+	video.setPicture((page.width - dw) / 2, (page.height - dh) / 2, dw, dh);
 }
 
 }	// namespace
@@ -88,11 +91,13 @@ extern "C" int brick_video_init(void)
 	if (!video.init(true, true, error, 1024, 512))
 	{
 		DS_LOG("brick video: %s", error.c_str());
+		video.term();	// NextUI's mode and page again, whatever was made
 		return 0;
 	}
-	// the panel as near the PSP's rate as its lines allow (788 a frame, about 59.93 Hz); the game keeps its own clock (59.94), and
-	// when two frames already wait the next is given up rather than holding the game. Restored at exit (Panel::term), and by
-	// Deadstation Portable's launch.sh should the module crash. DSP_PANEL_LINES (dev): another frame length.
+	// the panel as near the PSP's rate as it goes (the Brick's: 788 lines a frame, about 59.93 Hz; an H700's: its dots a line,
+	// within 1%); the game keeps its own clock (59.94), and when two frames already wait the next is given up rather than holding
+	// the game. Restored at exit (Panel::term), and by Deadstation Portable's launch.sh should the module crash. DSP_PANEL_LINES
+	// (dev): another frame length on the Brick.
 	{
 		const char *e = getenv("DSP_PANEL_LINES");
 		const uint32_t lines = e ? (uint32_t)atoi(e) : 788u;
