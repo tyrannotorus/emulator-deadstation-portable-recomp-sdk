@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge_shared.h b/src/rt/ge_shared.h
-index 803247d3..460d1ae7 100644
+index 803247d3..720ee9c5 100644
 --- a/src/rt/ge_shared.h
 +++ b/src/rt/ge_shared.h
 @@ -401,12 +401,31 @@ typedef struct GeTnlParams {
@@ -34,7 +34,7 @@ index 803247d3..460d1ae7 100644
  typedef struct GeTnlPrim {
      const GeTnlParams *params;
      const GeTnlVtx *refs;
-@@ -414,6 +433,19 @@ typedef struct GeTnlPrim {
+@@ -414,8 +433,49 @@ typedef struct GeTnlPrim {
      const uint32_t *tri;
      uint32_t ntri;
      float box[4];                      /* x0, y0, x1, y1: framebuffer pixels every vertex is in */
@@ -51,6 +51,36 @@ index 803247d3..460d1ae7 100644
 +     * 1 records and raw vertices, 2 corners) the oldest position it reads and the ring's end after it */
 +    uint32_t ring, ring_first, ring_param, ring_corner;
 +    uint64_t ring_lo[3], ring_end[3];
++    /* the lowest alpha psp_tnl.vert gives the PRIM's vertices (its `a`, before the texture function), 0 when not known: the
++     * renderer drops an alpha test it proves always passes (alpha_proven) */
++    uint32_t amin;
++    /* the vertex configuration psp_tnl.vert is specialized for (ge_tnl_vcfg); set with ring, else made from params */
++    uint32_t vcfg[3];
  } GeTnlPrim;
  
++/* The vertex configuration psp_tnl.vert is compiled for (its constants 13-15): the record's vertex format, skinning,
++ * lighting (each light on, point, components), texture map and fog. A field the configuration does not read is zeroed, so
++ * PRIMs that run the same code share one pipeline: the weights' format without skinning, the normal without lighting or a
++ * texture map that reads it, the material and lights without lighting, the map's source outside projection mapping.
++ *   [0] the format's offsets (vfmt[0]); [1] its formats (vfmt[1] bits 0-23) and the weights' offset (bits 24-31);
++ *   [2] weights 0..8 (bits 0-3), lit (4), material update (5-7), texture map (8-9) and its source (10-11), fog mode
++ *       (12-13), light l on (16 + 4l), point (17 + 4l), components (18 + 4l, 2 bits) */
++static inline void ge_tnl_vcfg(const GeTnlParams *q, uint32_t out[3]) {
++    const uint32_t w = q->weights > 8u ? 8u : q->weights, lit = q->lighting != 0u;
++    const uint32_t tmm = q->texmap & 3u, tsrc = tmm == 1u ? (q->texmap >> 8) & 3u : 0u;
++    uint32_t v0 = q->vfmt[0], v1 = q->vfmt[1] & 0xFFFFFFu, wo = q->vfmt[2] & 255u;
++    if (!w) { v1 &= ~0xFF0000u; wo = 0u; }   /* the weights' format, count and offset: read only to skin */
++    if (!lit && tmm != 2u && !(tmm == 1u && tsrc == 2u)) { v0 |= 0xFF00u; v1 &= ~0xF0u; }   /* no normal read */
++    uint32_t mode = w | lit << 4 | tmm << 8 | tsrc << 10 | (q->fog_mode & 3u) << 12;
++    if (lit) {
++        mode |= (q->mat_update & 7u) << 5;
++        for (uint32_t l = 0; l < GE_TNL_LIGHTS; l++)
++            if (q->light[l].on)
++                mode |= (1u | (q->light[l].point ? 2u : 0u) | (q->light[l].comp & 3u) << 2) << (16u + 4u * l);
++    }
++    out[0] = v0; out[1] = v1 | wo << 24; out[2] = mode;
++}
++
  /* Implemented in ge.c. */
+ void      ge_set_gpu_hooks(const GeGpuHooks *h);
+ const GeGpuHooks *ge_get_gpu_hooks(void);

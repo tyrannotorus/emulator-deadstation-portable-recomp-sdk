@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/ge_gpu.c b/src/rt/gpu_sdl3vk/ge_gpu.c
-index 92e5d2de..3ec5d2a6 100644
+index 92e5d2de..25a52db6 100644
 --- a/src/rt/gpu_sdl3vk/ge_gpu.c
 +++ b/src/rt/gpu_sdl3vk/ge_gpu.c
 @@ -129,18 +129,54 @@
@@ -97,7 +97,7 @@ index 92e5d2de..3ec5d2a6 100644
  #define F_FMT_SHIFT 10                     /* bits 10-11: framebuffer psm for quantization */
  /* bits 17-19 (cfg[0] bits 25-27): the bound texture is a scaled copy (tex_scale.h), factor =
   * value + 1; 0 for every guest texture and render target, so the shader samples exactly as
-@@ -221,6 +266,12 @@ typedef struct {
+@@ -221,6 +266,13 @@ typedef struct {
      uint8_t cmask;                         /* VkColorComponentFlags */
      uint8_t tnl;                           /* 1: psp_tnl.vert over GeTnlVtx (#318) */
      uint8_t azero;                         /* 1: alpha blend factors ZERO, ZERO (stores 0) */
@@ -107,10 +107,20 @@ index 92e5d2de..3ec5d2a6 100644
 +    uint8_t dstread;                       /* the shader reads the destination (shader blend, stencil) */
 +    uint8_t discards;                      /* a test can drop the fragment: psp.frag's discards compiled in */
 +    uint32_t fcfg;                         /* psp.frag's cfg.x (texture function, flags): a specialization constant */
++    uint32_t vcfg[3];                      /* T&L: psp_tnl.vert's vertex configuration (ge_tnl_vcfg), its constants 13-15 */
  } PipeKey;
  
  typedef struct {
-@@ -238,6 +289,7 @@ typedef struct {
+@@ -234,10 +286,16 @@ typedef struct {
+      * twin of the same image instead. */
+     struct Target *tsrc;
+     uint8_t tsnap, tvar;
++    /* The alpha test's proof (alpha_proven): 0 none (another test can drop a fragment too, or no alpha passes the test
++     * everywhere above it); else how psp.frag makes the fragment's alpha, 1 the vertex's, 2 the texture's, 3 their product;
++     * atex the bound texture's lowest alpha, apass the lowest alpha from which the test passes every value up to 255 */
++    uint8_t aproof, atex;
++    uint16_t apass;
+     /* With a scaled copy bound (tex_scale.h): the entry's unscaled set, which a draw that maps one
       * texel to one pixel binds instead (xs_onetoone_plain). VK_NULL_HANDLE otherwise. */
      VkDescriptorSet dset_plain;
      uint32_t first, count;
@@ -118,15 +128,16 @@ index 92e5d2de..3ec5d2a6 100644
  } Batch;
  
  /* Everything besides level 0 that shapes a cached mip chain and its sampler (#1373). All
-@@ -292,6 +344,7 @@ typedef struct {
+@@ -292,6 +350,8 @@ typedef struct {
          VkDescriptorSet set;
          VkSampler smp_af; VkDescriptorSet set_af;
      } xs;
 +    uint32_t hash_run;   /* the GE run (g_ge_run_gen) its content hash was last read in, + 1 */
++    uint8_t amin;        /* the lowest alpha of its decoded levels (alpha_proven); 0 until decoded */
  } TexEnt;
  
  typedef struct { PipeKey key; VkPipeline pipe; int used; } PipeEnt;
-@@ -359,6 +412,7 @@ typedef struct Target {
+@@ -359,6 +419,7 @@ typedef struct Target {
      uint64_t wgen, tgen;
      uint32_t tseed;
      int tshow;                             /* the coming present shows the twin */
@@ -134,7 +145,7 @@ index 92e5d2de..3ec5d2a6 100644
  } Target;
  
  static void target_note_drawn(Target *t, int y0, int y1) {
-@@ -413,13 +467,22 @@ typedef struct {
+@@ -413,13 +474,22 @@ typedef struct {
      uint32_t recorded_ops;
      uint32_t vused;
      /* GPU T&L arenas (#318): vertex references, parameter records, and the set binding them. */
@@ -160,7 +171,16 @@ index 92e5d2de..3ec5d2a6 100644
      /* SR_GPU_TIMESTAMPS: timestamps written into this recording (its start, one after each
       * recorded op, its end; 0 when none), and the submit reason of the work between query i and
       * query i + 1. */
-@@ -455,6 +518,13 @@ static uint64_t s_cnt_xs_bound = 0, s_cnt_xs_uploads = 0, s_cnt_xs_stale = 0, s_
+@@ -444,6 +514,8 @@ static NkTexRepl *s_repl = NULL;
+ static uint64_t s_cnt_repl_bound = 0, s_cnt_repl_queued = 0;
+ static uint64_t s_xs_serial = 0;          /* content generations handed out */
+ static int s_tex_bound_scale = 1;          /* factor of the set tex_get last returned */
++static uint8_t s_tex_bound_amin;           /* the lowest alpha of the set tex_get last returned, 0 when not known */
++static uint8_t s_tex_decoded_amin;         /* tex_decode_upload's: the lowest alpha of the levels it decoded */
+ static VkDescriptorSet s_tex_plain_set;    /* with a copy returned: the entry's unscaled set */
+ /* A draw that maps one texel to one pixel binds the unscaled texture even when a copy is ready:
+  * xBRZ adds no detail at that size, and a copy of an atlas (a font page) carries neighbouring
+@@ -455,6 +527,13 @@ static uint64_t s_cnt_xs_bound = 0, s_cnt_xs_uploads = 0, s_cnt_xs_stale = 0, s_
  static uint64_t s_cnt_xs_reclaimed = 0, s_cnt_xs_budget_short = 0, s_cnt_xs_upload_capped = 0;
  static uint32_t s_tex_pool_sets = 0;
  static GeState  *s_ge;
@@ -174,7 +194,7 @@ index 92e5d2de..3ec5d2a6 100644
  static uint16_t *s_zbuf;
  
  static VkPhysicalDevice s_pdev;
-@@ -476,7 +546,16 @@ static uint32_t s_readback_cursor;
+@@ -476,7 +555,17 @@ static uint32_t s_readback_cursor;
  static unsigned long long s_readback_commit_failures;
  static int s_readback_full;                /* SR_GPU_READBACK_FULL: the reference copy (#323) */
  
@@ -188,10 +208,11 @@ index 92e5d2de..3ec5d2a6 100644
 +
  static VkRenderPass s_rp;
 +static VkRenderPass s_rp_dev_fresh;   /* (dev) DSP_LOADOPS=1: s_rp with no tile loaded and no depth stored */
++static VkRenderPass s_rp_clear[4];    /* s_rp whose load clears: [1] the colour, [2] the depth, [3] both (clear_fold) */
  
  static VkBuffer s_xfer;                    /* pixel transfer staging (at least 1MB) */
  static VkDeviceMemory s_xfer_m;
-@@ -491,11 +570,58 @@ static VkShaderModule s_vs_tnl;
+@@ -491,11 +580,58 @@ static VkShaderModule s_vs_tnl;
  static VkDescriptorSetLayout s_tnl_dlayout;   /* set 1: the slot's GeTnlParams arena */
  static VkDescriptorPool s_tnl_dpool;
  static int s_tnl_ready;                       /* arenas and sets allocated */
@@ -252,23 +273,26 @@ index 92e5d2de..3ec5d2a6 100644
  static TnlBox *s_tnl_box;
  static unsigned long s_cnt_tnl_prims, s_cnt_tnl_tris;
  
-@@ -726,7 +852,15 @@ static size_t s_tex_shadow_bytes;
+@@ -726,7 +862,18 @@ static size_t s_tex_shadow_bytes;
  static unsigned long s_cnt_submit = 0, s_cnt_tri = 0, s_cnt_spr = 0, s_cnt_line = 0;
  static unsigned long s_cnt_nonfinite = 0;
  static uint64_t s_cnt_batches = 0, s_cnt_verts = 0;
 +/* (dev) render passes, batches recorded, queue submits so far, for the GE worker's timing line */
 +static uint64_t s_dev_passes, s_dev_batches, s_dev_submits, s_dev_verts, s_dev_tnl_verts;   /* verts: indices drawn */
 +static uint64_t s_dev_texup, s_dev_texnew;
-+void gegpu_dev_counts(uint64_t out[7]) {
++static uint64_t s_dev_folded;   /* (dev) passes that began with a folded clear (clear_fold) */
++static uint64_t s_dev_disc_verts, s_dev_pt_verts, s_dev_aproven;   /* indices drawn with a discard, those writing depth; draws
++                                                                    * alpha_proven took the discard from */
++void gegpu_dev_counts(uint64_t out[10]) {
 +    out[0] = s_dev_passes; out[1] = s_dev_batches; out[2] = s_dev_submits; out[3] = s_dev_texup; out[4] = s_dev_texnew;
-+    out[5] = s_dev_verts; out[6] = s_dev_tnl_verts;
++    out[5] = s_dev_verts; out[6] = s_dev_tnl_verts; out[7] = s_dev_disc_verts; out[8] = s_dev_pt_verts; out[9] = s_dev_aproven;
 +}
  unsigned long s_cnt_present_gpu = 0;
 +static int passlog_on(void);   /* (dev) DSP_PASSLOG */
  
  /* Public read-only accessor: number of GE list submissions since process start.
   * Unused by the recomp/runtime; kept available for downstream tools/diffing. */
-@@ -753,6 +887,27 @@ static uint32_t s_pxscratch[FB_W * FB_H];
+@@ -753,6 +900,27 @@ static uint32_t s_pxscratch[FB_W * FB_H];
   * in the mapped buffer was about half of a 2x frame's CPU time in a measured title (#1296). */
  static uint32_t s_pxwide[FB_W * MAX_SCALE];
  static uint16_t s_zwide[FB_W * MAX_SCALE];
@@ -296,7 +320,7 @@ index 92e5d2de..3ec5d2a6 100644
  
  #define VKC(expr) do { VkResult vr_ = (expr); if (vr_ != VK_SUCCESS) { \
      fprintf(stderr, "gegpu: %s failed: %d\n", #expr, (int)vr_); return 0; } } while (0)
-@@ -916,6 +1071,23 @@ static void to_layout(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspec
+@@ -916,6 +1084,23 @@ static void to_layout(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspec
      *cur = want;
  }
  
@@ -320,7 +344,7 @@ index 92e5d2de..3ec5d2a6 100644
  /* SR_GPU_SNAPBAR_MUTANT (gpu-coherence-selftest-snapbar-mutants only; never in a product build)
   * breaks one property of the snapshot-copy barriers that the submit-batch case checks:
   * 1 records one barrier command per image (the stream before the pair), 2 leaves the target
-@@ -1132,8 +1304,8 @@ static void ts_report(int final) {
+@@ -1132,8 +1317,8 @@ static void ts_report(int final) {
      uint64_t sum = 0;
      for (int i = 0; i < SR_PERF_GE_REASON_COUNT; i++) sum += ns[i];
      double per = presents ? (double)presents : 1.0;
@@ -331,7 +355,7 @@ index 92e5d2de..3ec5d2a6 100644
      for (int i = 0; i < SR_PERF_GE_REASON_COUNT; i++)
          if (ns[i]) fprintf(stderr, " %s=%.3f", s_ts_reason_name[i], (double)ns[i] / 1e6 / per);
      if (final) fprintf(stderr, " gpu_ms_total=%.3f", (double)sum / 1e6);
-@@ -1156,9 +1328,17 @@ static void ts_note_present(void) {
+@@ -1156,9 +1341,17 @@ static void ts_note_present(void) {
  static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
      if (!slot || !slot->in_flight) return 1;
      uint64_t perf_started = sr_perf_now_ns();
@@ -349,7 +373,7 @@ index 92e5d2de..3ec5d2a6 100644
      ts_collect(slot);
      replay_note_wait(boundary, waited);
      if (perf_started) {
-@@ -1178,8 +1358,13 @@ static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
+@@ -1178,8 +1371,13 @@ static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
      slot->reason_mask = 0;
      slot->recorded_ops = 0;
      slot->vused = 0;
@@ -364,7 +388,7 @@ index 92e5d2de..3ec5d2a6 100644
      return 1;
  }
  
-@@ -1201,6 +1386,9 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+@@ -1201,6 +1399,9 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
      /* A single wait-all is sufficient at a CPU-visible boundary. All work is on
       * one queue, so it also preserves render -> copy -> next-render ordering. */
      uint64_t perf_started = sr_perf_now_ns();
@@ -374,7 +398,7 @@ index 92e5d2de..3ec5d2a6 100644
      uint64_t wait_started = SDL_GetTicksNS();
      VKC(vkWaitForFences(s_dev, count, fences, VK_TRUE, UINT64_MAX));
      uint64_t waited = SDL_GetTicksNS() - wait_started;
-@@ -1228,7 +1416,7 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+@@ -1228,7 +1429,7 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
          slot->reason_mask = 0;
          slot->recorded_ops = 0;
          slot->vused = 0;
@@ -383,7 +407,7 @@ index 92e5d2de..3ec5d2a6 100644
          slot->xfer_used = 0;
      }
      return 1;
-@@ -1238,6 +1426,23 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+@@ -1238,6 +1439,23 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
   * retires, which also protects every vertex-arena range previously submitted in it. */
  static int cmd_begin_fresh(void) {
      SubmitSlot *slot = &s_submit[s_async_submit ? s_submit_cursor : 0];
@@ -407,7 +431,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (!cmd_wait_slot(slot, GEGPU_BOUNDARY_OTHER)) return 0;
      /* A synchronous boundary can retire earlier queue work without acquiring every
       * signaled GE slot. Starting a new recording always owns a fresh arena logically,
-@@ -1245,8 +1450,12 @@ static int cmd_begin_fresh(void) {
+@@ -1245,8 +1463,12 @@ static int cmd_begin_fresh(void) {
      slot->reason_mask = 0;
      slot->recorded_ops = 0;
      slot->vused = 0;
@@ -421,7 +445,7 @@ index 92e5d2de..3ec5d2a6 100644
      s_cmd_slot = slot;
      s_cmd = slot->cmd;
      vkResetCommandBuffer(s_cmd, 0);
-@@ -1264,11 +1473,20 @@ static int cmd_finish_submit(SrPerfGeReason reason, int defer) {
+@@ -1264,11 +1486,20 @@ static int cmd_finish_submit(SrPerfGeReason reason, int defer) {
      VKC(vkEndCommandBuffer(s_cmd));
      VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
      si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
@@ -442,7 +466,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (sr_perf_enabled) sr_perf_ge_submit(reason);
      slot->reason = reason;
      slot->in_flight = 1;
-@@ -1278,6 +1496,9 @@ static int cmd_finish_submit(SrPerfGeReason reason, int defer) {
+@@ -1278,6 +1509,9 @@ static int cmd_finish_submit(SrPerfGeReason reason, int defer) {
      if (defer) s_submit_cursor = (s_submit_cursor + 1u) % SUBMIT_FRAMES;
      s_cmd_slot = NULL;
      s_cmd = VK_NULL_HANDLE;
@@ -452,7 +476,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (!defer && !cmd_wait_slot(slot, boundary_for_reason(reason))) return 0;
      return 1;
  }
-@@ -1302,20 +1523,27 @@ static int cmd_begin(void) {
+@@ -1302,20 +1536,27 @@ static int cmd_begin(void) {
  
  /* `tverts` and `tparams` are the T&L arena space the op needs; tparams counts the records
   * from the start of the staged array, as submit_range may place them past the slot's cursor. */
@@ -484,7 +508,7 @@ index 92e5d2de..3ec5d2a6 100644
  
  static int cmd_batch_record(SrPerfGeReason reason) {
      if (!s_cmd_slot) return 0;
-@@ -1476,37 +1704,40 @@ static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32
+@@ -1476,37 +1717,40 @@ static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32
      return d;
  }
  
@@ -536,7 +560,7 @@ index 92e5d2de..3ec5d2a6 100644
  static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, uint32_t fmt,
                            int y0, int y1) {
      uint32_t srow = SCL_W;
-@@ -1521,15 +1752,15 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
+@@ -1521,15 +1765,15 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
      uint32_t wb = desc.width;
      uint32_t rba = span.base;
      for (uint32_t y = (uint32_t)y0; y < (uint32_t)y1; y++) {
@@ -556,7 +580,84 @@ index 92e5d2de..3ec5d2a6 100644
          }
      }
      return 1;
-@@ -1806,6 +2037,59 @@ static void pcache_close(int save) {
+@@ -1761,15 +2005,13 @@ static void pcache_open(VkPhysicalDevice pdev) {
+     free(buf);
+ }
+ 
+-/* Writes the cache back when `save` and the driver's data changed, prints the exit line and
+- * destroys the cache. The device must be idle. */
+-static void pcache_close(int save) {
+-    if (!s_pcache) return;
+-    char result[160];
+-    snprintf(result, sizeof result, "not saved");
++/* Writes the driver's cache to the file when it holds more than the file did, saying what it did in result: at exit, and
++ * five seconds after this run last made a pipeline (pcache_save_due), so a run that ends without its exit (killed, or
++ * stopped by its route) keeps the pipelines it compiled, which take the GE8300 up to a second each. */
++static void pcache_save(char *result, size_t rn) {
+     size_t sz = 0;
+     void *data = NULL;
+-    if (save) {
++    {
+         VkResult r = vkGetPipelineCacheData(s_dev, s_pcache, &sz, NULL);
+         if (r == VK_SUCCESS && sz) {
+             data = malloc(sz);
+@@ -1777,35 +2019,107 @@ static void pcache_close(int save) {
+         }
+         const char *why = NULL;
+         if (r != VK_SUCCESS || !data) {
+-            snprintf(result, sizeof result, "not saved: the driver returned no data (%d)", (int)r);
++            snprintf(result, rn, "not saved: the driver returned no data (%d)", (int)r);
+         } else if (s_pcache_loaded && sz == s_pcache_loaded_n &&
+                    nk_pcache_fnv1a64(0, data, sz) == s_pcache_loaded_hash) {
+-            snprintf(result, sizeof result, "unchanged, %zu bytes", sz);
++            snprintf(result, rn, "unchanged, %zu bytes", sz);
+         } else if (sz <= s_pcache_file_n) {
+             /* Never replace a file with less data than it held: the driver ignored the file, or
+              * this run made no more than it had, and a short run must not shrink a good cache. */
+-            snprintf(result, sizeof result, "kept the file's %zu bytes over this run's %zu", s_pcache_file_n, sz);
++            snprintf(result, rn, "kept the file's %zu bytes over this run's %zu", s_pcache_file_n, sz);
+         } else {
+             size_t fn = 0;
+             uint8_t *file = nk_pcache_pack(&s_pcache_key, data, sz, &fn);
+             if (!file) why = "out of memory or too large";
+-            if (file && nk_pcache_write_file(s_pcache_path, file, fn, &why))
+-                snprintf(result, sizeof result, "saved %zu bytes", sz);
+-            else
+-                snprintf(result, sizeof result, "not saved: %s", why ? why : "unknown");
++            if (file && nk_pcache_write_file(s_pcache_path, file, fn, &why)) {
++                snprintf(result, rn, "saved %zu bytes", sz);
++                s_pcache_file_n = sz;   /* the file holds this now: a later save writes only more */
++            } else
++                snprintf(result, rn, "not saved: %s", why ? why : "unknown");
+             free(file);
+         }
+     }
++    free(data);
++}
++static uint64_t s_pcache_made_at;   /* when this run last made a pipeline, 0 once saved since */
++static void pcache_save_due(void) {
++    if (!s_pcache || !s_pcache_made_at || SDL_GetTicksNS() - s_pcache_made_at < 5000000000ull) return;
++    s_pcache_made_at = 0;
++    char result[160];
++    snprintf(result, sizeof result, "not saved");
++    pcache_save(result, sizeof result);
++    fprintf(stderr, "gegpu: pipeline cache: %s (%lu pipelines created so far)\n", result, s_pcache_creates);
++}
++
++/* Writes the cache back when `save` and the driver's data changed, prints the exit line and
++ * destroys the cache. The device must be idle. */
++static void pcache_close(int save) {
++    if (!s_pcache) return;
++    char result[160];
++    snprintf(result, sizeof result, "not saved");
++    if (save) pcache_save(result, sizeof result);
+     fprintf(stderr, "gegpu: pipeline cache: exit (%s, %s; %lu pipelines created in %.1f ms)\n",
+             s_pcache_loaded ? "started from the file" : "started empty", result, s_pcache_creates,
+             (double)s_pcache_create_ns / 1e6);
+-    free(data);
+     vkDestroyPipelineCache(s_dev, s_pcache, NULL);
+     s_pcache = VK_NULL_HANDLE;
+ }
  
  /* ---- pipelines ------------------------------------------------------------------------ */
  
@@ -616,7 +717,7 @@ index 92e5d2de..3ec5d2a6 100644
  static VkPipeline pipe_create(const PipeKey *k) {
      uint64_t profile_started = cpu_profile_now();
      VkPipelineShaderStageCreateInfo st[2] = {
-@@ -1814,6 +2098,26 @@ static VkPipeline pipe_create(const PipeKey *k) {
+@@ -1814,6 +2128,31 @@ static VkPipeline pipe_create(const PipeKey *k) {
      };
      st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
      st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = s_fs; st[1].pName = "main";
@@ -635,15 +736,20 @@ index 92e5d2de..3ec5d2a6 100644
 +    /* Vert+'s rows for both vertex shaders */
 +    static int simple_tnl = -1;   /* (dev) DSP_SIMPLE_TNL=1: psp_tnl.vert's k_simple_tnl */
 +    if (simple_tnl < 0) simple_tnl = getenv("DSP_SIMPLE_TNL") != NULL;
-+    const struct { float vpad, yscale; VkBool32 simple; } vspec_data = { (float)s_vpad, 2.0f / (float)FB_HT, simple_tnl ? VK_TRUE : VK_FALSE };
-+    const VkSpecializationMapEntry vsme[3] = { { 10, 0, sizeof(float) }, { 11, sizeof(float), sizeof(float) },
-+                                               { 12, 2 * sizeof(float), sizeof(VkBool32) } };
-+    const VkSpecializationInfo vspec = { k->tnl ? 3u : 2u, vsme, sizeof(vspec_data), &vspec_data };
++    /* and psp_tnl.vert's vertex configuration: each T&L pipeline compiled with only the decode, bones and lights its draws use */
++    const struct { float vpad, yscale; VkBool32 simple; uint32_t vcfg[3]; } vspec_data = {
++        (float)s_vpad, 2.0f / (float)FB_HT, simple_tnl ? VK_TRUE : VK_FALSE, { k->vcfg[0], k->vcfg[1], k->vcfg[2] } };
++    const VkSpecializationMapEntry vsme[6] = { { 10, 0, sizeof(float) }, { 11, sizeof(float), sizeof(float) },
++                                               { 12, 2 * sizeof(float), sizeof(VkBool32) },
++                                               { 13, 2 * sizeof(float) + sizeof(VkBool32), sizeof(uint32_t) },
++                                               { 14, 2 * sizeof(float) + sizeof(VkBool32) + sizeof(uint32_t), sizeof(uint32_t) },
++                                               { 15, 2 * sizeof(float) + sizeof(VkBool32) + 2 * sizeof(uint32_t), sizeof(uint32_t) } };
++    const VkSpecializationInfo vspec = { k->tnl ? 6u : 2u, vsme, sizeof(vspec_data), &vspec_data };
 +    st[0].pSpecializationInfo = &vspec;
  
      VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
      VkVertexInputAttributeDescription at[5] = {
-@@ -1824,20 +2128,16 @@ static VkPipeline pipe_create(const PipeKey *k) {
+@@ -1824,20 +2163,16 @@ static VkPipeline pipe_create(const PipeKey *k) {
          { 4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(GpuVert, box) },
      };
      /* GeTnlVtx for psp_tnl.vert */
@@ -670,7 +776,7 @@ index 92e5d2de..3ec5d2a6 100644
      vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
  
      VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
-@@ -1864,16 +2164,22 @@ static VkPipeline pipe_create(const PipeKey *k) {
+@@ -1864,16 +2199,22 @@ static VkPipeline pipe_create(const PipeKey *k) {
  
      VkPipelineColorBlendAttachmentState ba = {0};
      ba.blendEnable = k->blend_on;
@@ -698,7 +804,7 @@ index 92e5d2de..3ec5d2a6 100644
  
      VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                               VK_DYNAMIC_STATE_BLEND_CONSTANTS };
-@@ -1898,7 +2204,14 @@ static VkPipeline pipe_create(const PipeKey *k) {
+@@ -1898,7 +2239,14 @@ static VkPipeline pipe_create(const PipeKey *k) {
      const VkPipelineCache cache = s_pcache;
  #endif
      VkResult r = vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, &p);
@@ -714,7 +820,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (r == VK_SUCCESS) {
          s_pcache_creates++;
          if (cache != VK_NULL_HANDLE && cache == s_pcache) s_pcache_through++;   /* the handle the call took */
-@@ -1912,10 +2225,21 @@ static VkPipeline pipe_create(const PipeKey *k) {
+@@ -1912,10 +2260,21 @@ static VkPipeline pipe_create(const PipeKey *k) {
      return p;
  }
  
@@ -738,15 +844,17 @@ index 92e5d2de..3ec5d2a6 100644
              if (s_cpu_profile) {
                  s_cpu_profile_stats.pipeline_hits++;
                  cpu_profile_add(GEGPU_CPU_PIPELINE_LOOKUP, profile_started);
-@@ -1939,6 +2263,7 @@ static VkPipeline pipe_get(const PipeKey *k) {
+@@ -1938,7 +2297,9 @@ static VkPipeline pipe_get(const PipeKey *k) {
+     }
      VkPipeline p = pipe_create(k);
      if (!p) return VK_NULL_HANDLE;
++    s_pcache_made_at = SDL_GetTicksNS();
      s_pipes[s_pipe_n].key = *k; s_pipes[s_pipe_n].pipe = p; s_pipe_n++;
 +    if (!s_pipe_index[hi]) s_pipe_index[hi] = s_pipe_n;   /* hi: the free slot the probe stopped at */
      return p;
  }
  
-@@ -1987,6 +2312,29 @@ static VkDescriptorSet make_dst_descriptor(VkImageView view, VkDescriptorPool po
+@@ -1987,6 +2348,29 @@ static VkDescriptorSet make_dst_descriptor(VkImageView view, VkDescriptorPool po
      return set;
  }
  
@@ -776,7 +884,7 @@ index 92e5d2de..3ec5d2a6 100644
  /* ---- batch submission (GPU only, no VRAM I/O) ------------------------------------------- */
  
  static uint32_t s_flushgen = 1;            /* bumped per submit: invalidates state template */
-@@ -2001,7 +2349,8 @@ static uint32_t s_pend_batches, s_pend_count;
+@@ -2001,7 +2385,8 @@ static uint32_t s_pend_batches, s_pend_count;
  static void batches_reset(void) {
      s_nbatch = 0; s_nverts = 0;
      s_nwbatch = 0;
@@ -786,7 +894,7 @@ index 92e5d2de..3ec5d2a6 100644
      s_pend_box = k_snap_rect_empty;
      s_pend_batches = s_pend_count = 0;
      s_flushgen++;
-@@ -2063,12 +2412,12 @@ static SnapRect tnl_rect(const Batch *b, uint32_t first, uint32_t count) {
+@@ -2063,12 +2448,12 @@ static SnapRect tnl_rect(const Batch *b, uint32_t first, uint32_t count) {
      float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
      /* The boxes are in staging order, so by first reference: find the first PRIM that ends
       * past `first`, then walk while PRIMs start before the range's end. */
@@ -801,7 +909,7 @@ index 92e5d2de..3ec5d2a6 100644
          const TnlBox *t = &s_tnl_box[i];
          if (t->x0 < x0) x0 = t->x0;
          if (t->y0 < y0) y0 = t->y0;
-@@ -2151,10 +2500,11 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
+@@ -2151,10 +2536,11 @@ static void snapshot_copy_record(Target *t, VkImageLayout t_after) {
      ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
      ic.srcSubresource.layerCount = 1;
      ic.dstSubresource = ic.srcSubresource;
@@ -816,15 +924,100 @@ index 92e5d2de..3ec5d2a6 100644
      ic.extent.depth = 1;
      vkCmdCopyImage(s_cmd, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     s_snapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-@@ -2242,6 +2592,7 @@ typedef struct {
+@@ -2242,8 +2628,92 @@ typedef struct {
      const Batch *arr;
      uint32_t b0, b1, v0, tv0, p0, param_base, ntverts;
      VkDeviceSize vertex_offset, tvertex_offset;
 +    uint32_t vr0, ibase;   /* the range's first staged vertex record; its indices' place in the slot */
  } RangeRec;
  
++/* A pass that begins with the PSP's screen clear: clear-mode sprites (no blend, no stencil or shader blend, the depth test
++ * ALWAYS) of one colour and one depth whose rectangles cover the whole 480x272 screen within their scissor. The render pass
++ * clears instead (its load: s_rp_clear) and those batches are not drawn: a tile GPU then neither loads, shades nor stores
++ * them, where the clear was a full-screen draw through psp.frag (~2.5 ms a frame of the GE8300 at 1024x768). The value is
++ * what psp.frag would store: the colour's 8 bits, the alpha as the target's format keeps it, the depth z / 65535. The load
++ * clears the whole image: Vert+'s rows above and below the PSP's and the columns past 480 too, which the PSP's clear leaves
++ * (rows the PSP does not have, columns no screen shows). Returns the batches folded (0: none) and the pass's mask (bit 0
++ * colour, bit 1 depth) in *mask. */
++static uint32_t clear_fold(const RangeRec *r, int *mask, VkClearValue cv[2]) {
++    *mask = 0;
++    if (r->arr != s_batch) return 0;
++    uint32_t i = r->b0, rgba = 0;
++    float z = 0.0f;
++    const Batch *f = &r->arr[i];
++    float rx0[64], rx1[64], ry0[64], ry1[64];
++    uint32_t nr = 0;
++    for (; i < r->b1; i++) {
++        const Batch *b = &r->arr[i];
++        const uint32_t fl = b->key.fcfg >> 8;
++        if (b->key.tnl || !(fl & F_CLEAR) || (fl & (F_STENCIL | F_SHBLEND | F_SALPHA | F_DUALSRC | F_FULLC | F_PERSP)) ||
++            b->key.blend_on || b->key.logicop || b->key.dstread || (b->key.ztest && b->key.zfunc != VK_COMPARE_OP_ALWAYS) ||
++            b->count == 0 || b->count % 6u || b->key.cmask != f->key.cmask || b->key.zwrite != f->key.zwrite ||
++            b->key.fcfg != f->key.fcfg || (b->key.cmask != 0xFu && b->key.cmask != 0u) ||
++            b->sx > 0 || b->sy > 0 || b->sx + b->sw < 480 || b->sy + b->sh < FB_H)
++            break;
++        const GpuVert *v = &s_vcpu[b->first];
++        int ok = 1;
++        for (uint32_t k = 0; k < b->count && ok; k += 6) {
++            const GpuVert *q = v + k;
++            /* hook_sprite's six corners: (xa, ya) (xb, ya) (xa, yb) (xb, ya) (xb, yb) (xa, yb) */
++            ok = q[0].x == q[2].x && q[0].x == q[5].x && q[1].x == q[3].x && q[1].x == q[4].x &&
++                 q[0].y == q[1].y && q[0].y == q[3].y && q[2].y == q[4].y && q[2].y == q[5].y && nr < 64u;
++            for (int c = 0; c < 6 && ok; c++) {
++                if (i == r->b0 && k == 0 && c == 0) { rgba = q[0].rgba; z = q[0].z; }
++                ok = q[c].rgba == rgba && q[c].z == z;
++            }
++            if (ok) {
++                rx0[nr] = fminf(q[0].x, q[1].x); rx1[nr] = fmaxf(q[0].x, q[1].x);
++                ry0[nr] = fminf(q[0].y, q[2].y); ry1[nr] = fmaxf(q[0].y, q[2].y);
++                nr++;
++            }
++        }
++        if (!ok) break;
++    }
++    const uint32_t n = i - r->b0;
++    if (!n) return 0;
++    /* the rectangles cover the screen: full-height strips across it, or full-width bands down it */
++    int cols = 1, rows = 1;
++    for (uint32_t k = 0; k < nr; k++) {
++        cols &= ry0[k] <= 0.0f && ry1[k] >= (float)FB_H;
++        rows &= rx0[k] <= 0.0f && rx1[k] >= 480.0f;
++    }
++    if (!cols && !rows) return 0;
++    float reach = 0.0f;   /* covered from 0 to here, along the axis the strips cross */
++    for (int grew = 1; grew;) {
++        grew = 0;
++        for (uint32_t k = 0; k < nr; k++) {
++            const float a = cols ? rx0[k] : ry0[k], e = cols ? rx1[k] : ry1[k];
++            if (a <= reach && e > reach) { reach = e; grew = 1; }
++        }
++    }
++    if (reach < (cols ? 480.0f : (float)FB_H)) return 0;
++    if (f->key.cmask) {
++        const uint32_t fbfmt = (f->key.fcfg >> (8 + F_FMT_SHIFT)) & 3u;
++        uint32_t a = rgba >> 24;
++        if (fbfmt == 0u) a = 255u;
++        else if (fbfmt == 1u) a = a >= 128u ? 255u : 0u;
++        else if (fbfmt == 2u) { const uint32_t q4 = a >> 4; a = (q4 << 4) | q4; }
++        cv[0].color.float32[0] = (float)(rgba & 255u) / 255.0f;
++        cv[0].color.float32[1] = (float)((rgba >> 8) & 255u) / 255.0f;
++        cv[0].color.float32[2] = (float)((rgba >> 16) & 255u) / 255.0f;
++        cv[0].color.float32[3] = (float)a / 255.0f;
++        *mask |= 1;
++    }
++    if (f->key.zwrite) {
++        cv[1].depthStencil.depth = z * (1.0f / 65535.0f);
++        cv[1].depthStencil.stencil = 0;
++        *mask |= 2;
++    }
++    if (!*mask) return 0;
++    return n;
++}
++
  /* Record batches [r->b0, r->b1) as one render pass into `t`'s image, or (twin) into its host
-@@ -2260,32 +2611,84 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
+  * twin with the twin's picture options, descriptor sets and snapshot. Color ends
+  * SHADER_READ_ONLY (the render pass's final layout). */
+@@ -2260,32 +2730,111 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
      }
  
@@ -838,6 +1031,16 @@ index 92e5d2de..3ec5d2a6 100644
 -    rbi.renderPass = s_rp; rbi.framebuffer = twin ? t->tfb : t->fb;
 +    rbi.renderPass = s_rp_dev_fresh && !twin ? s_rp_dev_fresh : s_rp; rbi.framebuffer = twin ? t->tfb : t->fb;
      rbi.renderArea.extent.width = cw; rbi.renderArea.extent.height = ch;
++    VkClearValue fold_cv[2];
++    memset(fold_cv, 0, sizeof fold_cv);
++    int fold_mask = 0;
++    const uint32_t folded = twin || s_rp_dev_fresh ? 0u : clear_fold(r, &fold_mask, fold_cv);
++    if (folded) {
++        rbi.renderPass = s_rp_clear[fold_mask];
++        rbi.clearValueCount = 2;
++        rbi.pClearValues = fold_cv;
++        s_dev_folded++;
++    }
 +    if (!twin && !t->inset) {
 +        t->inset = make_input_descriptor(t->view);
 +        if (!t->inset) fprintf(stderr, "gegpu: no input-attachment set for a target: its shader blends read nothing\n");
@@ -864,10 +1067,27 @@ index 92e5d2de..3ec5d2a6 100644
 +                fprintf(stderr, "PASSFIRST shown %lu: %u vertices, box %d,%d-%d,%d, cmask %u, zwrite %u\n", s_cnt_present_gpu, f->count,
 +                        fr.x0, fr.y0, fr.x1, fr.y1, f->key.cmask, f->key.zwrite);
 +            }
++            {   /* each 2D (not T&L) batch: its box (PSP pixels), state and source; the boxes' area summed (an upper bound of their
++                 * pixels) */
++                unsigned long area = 0;
++                for (uint32_t i = r->b0; i < r->b1; i++) {
++                    const Batch *q = &r->arr[i];
++                    if (q->key.tnl) continue;
++                    const SnapRect qr = verts_rect(q, q->first, q->count);
++                    const long w = qr.x1 > qr.x0 ? qr.x1 - qr.x0 : 0, h = qr.y1 > qr.y0 ? qr.y1 - qr.y0 : 0;
++                    area += (unsigned long)(w * h);
++                    fprintf(stderr, "PASS2D shown %lu: #%u %u indices, box %d,%d-%d,%d (%ld px), blend %u %u/%u, z %u/%u, discard %u, "
++                            "dstread %u, cmask %x, flags %x, tex %s\n", s_cnt_present_gpu, i - r->b0, q->count, qr.x0, qr.y0, qr.x1, qr.y1,
++                            w * h, q->key.blend_on, q->key.srcf, q->key.dstf, q->key.ztest, q->key.zwrite, q->key.discards, q->key.dstread,
++                            q->key.cmask, (unsigned)(q->key.fcfg >> 8), q->tsrc ? "target" : q->tsnap ? "snapshot" :
++                            ((q->key.fcfg >> 8) & F_TEX) ? "cache" : "none");
++                }
++                fprintf(stderr, "PASS2D shown %lu: boxes %lu px of the PSP's 130560\n", s_cnt_present_gpu, area);
++            }
 +            fprintf(stderr, "PASS shown %lu: tgt 0x%x/%u fmt %u, %u batches, %u indices; clears %u (first: %s %dx%d at %d,%d), "
-+                    "discard %u, dst reads %u, blend %u, ztest %u, zwrite %u, T&L %u, textured %u (from targets %u)\n",
++                    "discard %u, dst reads %u, blend %u, ztest %u, zwrite %u, T&L %u, textured %u (from targets %u); clear folded: %u batches, mask %d\n",
 +                    s_cnt_present_gpu, t->fba, t->stride, t->fmt, r->b1 - r->b0, idx, clears,
-+                    ((f->key.fcfg >> 8) & F_CLEAR) ? "clear" : "draw", f->sw, f->sh, f->sx, f->sy, disc, dst, blend, zt, zw, tnl, tex, rtt);
++                    ((f->key.fcfg >> 8) & F_CLEAR) ? "clear" : "draw", f->sw, f->sh, f->sx, f->sy, disc, dst, blend, zt, zw, tnl, tex, rtt, folded, fold_mask);
 +        }
 +    }
  
@@ -876,7 +1096,8 @@ index 92e5d2de..3ec5d2a6 100644
 -    VkViewport vp = { 0, 0, (float)cw, (float)ch, 0.0f, 1.0f };
 +    VkViewport vp = { 0, 0, twin ? (float)cw : (float)FB_W * scale_f(), twin ? (float)ch : (float)FB_HT * scale_f(), 0.0f, 1.0f };
      vkCmdSetViewport(s_cmd, 0, 1, &vp);
-     const uint32_t b0 = r->b0, b1 = r->b1, v0 = r->v0, tv0 = r->tv0, p0 = r->p0;
+-    const uint32_t b0 = r->b0, b1 = r->b1, v0 = r->v0, tv0 = r->tv0, p0 = r->p0;
++    const uint32_t b0 = r->b0 + folded, b1 = r->b1, v0 = r->v0, tv0 = r->tv0, p0 = r->p0;
 +    s_dev_passes++;
 +    s_dev_batches += b1 - b0;
      const uint32_t param_base = r->param_base;
@@ -918,7 +1139,7 @@ index 92e5d2de..3ec5d2a6 100644
          VkPipeline p = pipe_get(&b->key);
          if (!p) {
              /* Not expected once the cache grows; say so rather than dropping silently. */
-@@ -2307,30 +2710,97 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
+@@ -2307,30 +2856,101 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
          } else if (s_cpu_profile) {
              s_cpu_profile_stats.pipeline_bind_redundant++;
          }
@@ -1007,6 +1228,10 @@ index 92e5d2de..3ec5d2a6 100644
 +        }
 +        s_dev_verts += b->count;
 +        if (b->key.tnl) s_dev_tnl_verts += b->count;
++        if (b->key.discards) {
++            s_dev_disc_verts += b->count;
++            if (b->key.ztest && b->key.zwrite) s_dev_pt_verts += b->count;
++        }
 +        {   /* (dev) DSP_SKIPDRAW=mask: classes of draws left out, their GPU cost measured by its absence: 1 discard pipelines,
 +             * 2 destination reads, 4 other blended, 8 2D (no T&L), 16 opaque T&L */
 +            static int skip = -1;
@@ -1027,7 +1252,7 @@ index 92e5d2de..3ec5d2a6 100644
          else
              vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
      }
-@@ -2345,6 +2815,9 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
+@@ -2345,6 +2965,9 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
      uint32_t v0 = UINT32_MAX, v1 = 0, tv0 = UINT32_MAX, tv1 = 0;
      for (uint32_t i = b0; i < b1; i++) {
          const Batch *b = &arr[i];
@@ -1037,7 +1262,7 @@ index 92e5d2de..3ec5d2a6 100644
          uint32_t *lo = b->key.tnl ? &tv0 : &v0, *hi = b->key.tnl ? &tv1 : &v1;
          if (b->first < *lo) *lo = b->first;
          if (b->first + b->count > *hi) *hi = b->first + b->count;
-@@ -2353,23 +2826,60 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
+@@ -2353,23 +2976,60 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
      if (tv0 == UINT32_MAX) tv0 = tv1 = 0;
      const uint32_t nverts = v1 - v0, ntverts = tv1 - tv0;
      /* The parameter records the range's references name: those of the PRIMs it holds. */
@@ -1104,7 +1329,7 @@ index 92e5d2de..3ec5d2a6 100644
          memcpy(s_cmd_slot->pmap + param_base, s_tnl_pcpu + p0, (size_t)(p1 - p0) * sizeof(GeTnlParams));
      }
      if (s_cpu_profile) {
-@@ -2385,8 +2895,8 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
+@@ -2385,8 +3045,8 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
                          s_cpu_profile_stats.phase[GEGPU_CPU_BIND_RECORD].ns;
  
      VkDeviceSize vertex_offset = (VkDeviceSize)vertex_base * sizeof(GpuVert);
@@ -1115,7 +1340,7 @@ index 92e5d2de..3ec5d2a6 100644
      /* The host twin's pass draws on the twin's copy of what this op starts from: a twin that
       * is behind (some write did not reach it) is first re-seeded from the authentic image. */
      int twin_pass = s_twin && t->tfb && t->dep && t->dep->timg;
-@@ -2425,8 +2935,19 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
+@@ -2425,8 +3085,19 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
      s_replay_stats.batches += b1 - b0;
      s_replay_stats.draws += b1 - b0;
      s_cmd_slot->vused += nverts;
@@ -1136,7 +1361,7 @@ index 92e5d2de..3ec5d2a6 100644
      int ok = cmd_batch_record(SR_PERF_GE_RENDER_BATCH);
      t->gpu_valid = 1;
      t->render_gen++;
-@@ -2468,38 +2989,23 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
+@@ -2468,38 +3139,23 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1) {
   * built held; every other shader-blend batch reads the snapshot unchanged, because nothing drawn
   * since its copy touches the pixels it reads. Leaves the color image SHADER_READ_ONLY. */
  static int submit_list(Target *t, const Batch *arr, uint32_t n) {
@@ -1191,7 +1416,7 @@ index 92e5d2de..3ec5d2a6 100644
      return ok;
  }
  
-@@ -2518,7 +3024,21 @@ static int submit_wings(void) {
+@@ -2518,7 +3174,21 @@ static int submit_wings(void) {
      return ok;
  }
  
@@ -1214,7 +1439,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (__builtin_expect(s_nwbatch != 0, 0)) {
          int ok = 1;
          if (s_nbatch && s_cur) ok = submit_list(s_cur, s_batch, s_nbatch);
-@@ -2563,6 +3083,14 @@ static void stats_tick(void) { stats_emit(0); }
+@@ -2563,6 +3233,14 @@ static void stats_tick(void) { stats_emit(0); }
  static int target_sync_cpu_writes(Target *t);
  
  static int target_readback(Target *t) {
@@ -1229,7 +1454,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (!t->gpu_valid) return 1;
      if (!target_sync_cpu_writes(t)) return 0;
      if (!t->gpu_valid) return 1;
-@@ -2627,11 +3155,10 @@ static int target_prepare_present(Target *t) {
+@@ -2627,11 +3305,10 @@ static int target_prepare_present(Target *t) {
      t->tshow = 0;
      if (s_twin && t->timg && !s_twin_authentic_shown) {
          int in_step = t->tgen == t->wgen;
@@ -1243,7 +1468,7 @@ index 92e5d2de..3ec5d2a6 100644
              } else {
                  (void)twin_seed_target(t, 0);
                  s_cnt_twin_present_auth++;
-@@ -2642,11 +3169,26 @@ static int target_prepare_present(Target *t) {
+@@ -2642,11 +3319,26 @@ static int target_prepare_present(Target *t) {
      }
      /* Presentation/readback command buffers are submitted outside the GE slot ring.
       * Close the GE chain first so their same-queue order reflects program order. */
@@ -1271,7 +1496,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (copy) {
          for (int i = 0; i < READBACK_FRAMES; i++) {
              ReadbackSlot *r = &s_readback[i];
-@@ -2703,7 +3245,7 @@ static int target_prepare_present(Target *t) {
+@@ -2703,7 +3395,7 @@ static int target_prepare_present(Target *t) {
  }
  
  /* Fill the target's color image from guest VRAM (creation / CPU-dirty reacquire).
@@ -1280,7 +1505,7 @@ index 92e5d2de..3ec5d2a6 100644
  static int target_upload(Target *t) {
      GeGpuFbDescriptor desc = target_descriptor(t->fba, t->stride, t->fmt);
      GeGpuFbSpan guest_span;
-@@ -2735,20 +3277,21 @@ static int target_upload(Target *t) {
+@@ -2735,20 +3427,21 @@ static int target_upload(Target *t) {
          }
          for (uint32_t x = t->stride; x < FB_W; x++) row[x] = 0;
          const uint32_t *wide = row;
@@ -1308,7 +1533,7 @@ index 92e5d2de..3ec5d2a6 100644
      c.bufferOffset = upload.offset;
      vkCmdCopyBufferToImage(s_cmd, upload.buffer, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
      to_layout(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
-@@ -2786,8 +3329,8 @@ static int target_read_dirty_edges(Target *t, DirtyEdgePixel *edges, uint32_t co
+@@ -2786,8 +3479,8 @@ static int target_read_dirty_edges(Target *t, DirtyEdgePixel *edges, uint32_t co
          copies[i].bufferOffset = (VkDeviceSize)i * sizeof(uint32_t);
          copies[i].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
          copies[i].imageSubresource.layerCount = 1;
@@ -1319,7 +1544,7 @@ index 92e5d2de..3ec5d2a6 100644
          copies[i].imageExtent.width = 1;
          copies[i].imageExtent.height = 1;
          copies[i].imageExtent.depth = 1;
-@@ -2809,8 +3352,8 @@ static uint32_t target_dirty_edge_rgba(const DirtyEdgePixel *edges, uint32_t cou
+@@ -2809,8 +3502,8 @@ static uint32_t target_dirty_edge_rgba(const DirtyEdgePixel *edges, uint32_t cou
  
  /* Patch the post-write guest bytes into an overlapping resident target. Pixels outside
   * the dirty byte span remain in the image, so GPU generation G1 survives; covered bytes
@@ -1330,7 +1555,7 @@ index 92e5d2de..3ec5d2a6 100644
  static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirty_bytes) {
      GeGpuFbDescriptor desc = target_descriptor(t->fba, t->stride, t->fmt);
      GeGpuFbSpan guest_span;
-@@ -2843,8 +3386,10 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
+@@ -2843,8 +3536,10 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
          row_x0[y] = byte0 / bpp;
          row_x1[y] = (byte1 + bpp - 1u) / bpp;
          row_used[y] = 1;
@@ -1343,7 +1568,7 @@ index 92e5d2de..3ec5d2a6 100644
          copy_count++;
      }
      if (!copy_count || upload_bytes == 0) return 1;
-@@ -2882,7 +3427,9 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
+@@ -2882,7 +3577,9 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
      for (uint32_t y = 0; y < FB_H; y++) {
          if (!row_used[y]) continue;
          uint32_t x0 = row_x0[y], x1 = row_x1[y];
@@ -1354,7 +1579,7 @@ index 92e5d2de..3ec5d2a6 100644
          uint32_t *dst = (uint32_t *)(upload.map + used);
          uint64_t row0 = target0 + (uint64_t)y * row_bytes;
          const uint8_t *guest_row = (const uint8_t *)SR_HOST(
-@@ -2904,22 +3451,21 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
+@@ -2904,22 +3601,21 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
                         (size_t)(byte1 - byte0));
              }
              uint32_t rgba = fb_unpack(raw, t->fmt);
@@ -1384,7 +1609,7 @@ index 92e5d2de..3ec5d2a6 100644
          ci++;
      }
  
-@@ -3175,7 +3721,10 @@ static VkDescriptorSet twin_dset(const Batch *b) {
+@@ -3175,7 +3871,10 @@ static VkDescriptorSet twin_dset(const Batch *b) {
  /* The twin pass's push constants for batch `b`: the authentic ones with the picture options. */
  static void twin_pc(const Batch *b, PushPC *out) {
      *out = b->pc;
@@ -1396,7 +1621,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (s_twin_color) {
          uint32_t cfg = (uint32_t)out->cfg[0];
          cfg &= ~((uint32_t)F_DITHER << 8);
-@@ -3198,6 +3747,7 @@ static void target_destroy(Target *t) {
+@@ -3198,6 +3897,7 @@ static void target_destroy(Target *t) {
      if (t->fb) vkDestroyFramebuffer(s_dev, t->fb, NULL);
      for (unsigned i = 0; i < TEX_FILTER_VARIANTS; i++)
          if (t->set[i]) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &t->set[i]);
@@ -1404,7 +1629,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (t->view) vkDestroyImageView(s_dev, t->view, NULL);
      if (t->img) vkDestroyImage(s_dev, t->img, NULL);
      if (t->mem) vkFreeMemory(s_dev, t->mem, NULL);
-@@ -3286,20 +3836,21 @@ static int depth_from_cpu(DepthEnt *d) {
+@@ -3286,20 +3986,21 @@ static int depth_from_cpu(DepthEnt *d) {
      for (uint32_t y = 0; y < FB_H; y++) {
          const uint16_t *src = s_zbuf + y * source_stride;
          const uint16_t *wide = src;
@@ -1432,7 +1657,7 @@ index 92e5d2de..3ec5d2a6 100644
      c.bufferOffset = upload.offset;
      vkCmdCopyBufferToImage(s_cmd, upload.buffer, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
      to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
-@@ -3328,7 +3879,7 @@ static int depth_to_cpu(DepthEnt *d) {
+@@ -3328,7 +4029,7 @@ static int depth_to_cpu(DepthEnt *d) {
      for (uint32_t y = 0; y < FB_H; y++)
          for (uint32_t x = 0; x < FB_W; x++)
              s_zbuf[y * d->zstride + x] =
@@ -1441,7 +1666,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(2u));
      d->cpu_dirty = 1;
      d->guest_dirty = 0;
-@@ -3374,7 +3925,7 @@ static int depth_readback_to_guest(DepthEnt *d) {
+@@ -3374,7 +4075,7 @@ static int depth_readback_to_guest(DepthEnt *d) {
          for (uint32_t x = 0; x < width; x++) {
              uint32_t linear = (y * d->zstride + x) * 2u;
              uint32_t addr = 0x04000000u + ((d->zba + linear) ^ 0x2040u);
@@ -1450,7 +1675,36 @@ index 92e5d2de..3ec5d2a6 100644
              if (!sr_inrange_n(addr, 2u)) return 0;
              memcpy(SR_HOST_LINEAR(addr), &value, sizeof value);
          }
-@@ -4492,7 +5043,81 @@ static void tex_xs_retry(TexEnt *e, uint32_t levels) {
+@@ -3929,6 +4630,12 @@ static int tex_decode_upload(VkImage img, int w, int h, uint32_t levels) {
+         if (perf_decode_started)
+             sr_perf_texture_decode(perf_decode_started,
+                                    level ? tex_level_source_size(level) : tex_source_size());
++        {   /* the lowest alpha of every level (alpha_proven): R8G8B8A8, alpha the fourth byte */
++            const uint8_t *px = (const uint8_t *)s_texscratch;
++            uint8_t m = level ? s_tex_decoded_amin : 255u;
++            for (size_t i = 3; i < (size_t)lw * (size_t)lh * 4u && m; i += 4) if (px[i] < m) m = px[i];
++            s_tex_decoded_amin = m;
++        }
+         cpu_profile_add(GEGPU_CPU_TEXTURE_DECODE, decode_started);
+         if (!tex_upload_level(img, &lay, level, level + 1u == levels, s_texscratch, lw, lh))
+             return 0;
+@@ -4440,6 +5147,7 @@ static void tex_xs_collect(void) {
+  * (tex_xs_bindable, tex_xs_eligible), else tex_entry_set's. s_tex_bound_scale reports which. */
+ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
+     s_tex_bound_scale = 1;
++    s_tex_bound_amin = e->amin;
+     if (!xs_enabled() || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels)) return tex_entry_set(e);
+     VkDescriptorSet set = e->xs.set;
+     if (s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23))) {
+@@ -4466,6 +5174,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
+      * applies to it, so no plain set is handed on. */
+     s_tex_plain_set = e->xs.repl_factor ? VK_NULL_HANDLE : tex_entry_set(e);
+     s_tex_bound_scale = e->xs.factor;
++    s_tex_bound_amin = 0;   /* a scaled or replaced copy: its alpha not read */
+     e->xs.last_bound = xs_now();
+     s_cnt_xs_bound++;
+     if (e->xs.repl_factor) s_cnt_repl_bound++;
+@@ -4492,8 +5201,83 @@ static void tex_xs_retry(TexEnt *e, uint32_t levels) {
      tex_xs_offer(e, e->hash, levels);
  }
  
@@ -1530,9 +1784,11 @@ index 92e5d2de..3ec5d2a6 100644
  static VkDescriptorSet tex_get(void) {
 +#endif
      s_tex_bound_scale = 1;
++    s_tex_bound_amin = 0;
      tex_xs_collect();
      int w = s_ge->tex_w, h = s_ge->tex_h;
-@@ -4513,6 +5138,9 @@ static VkDescriptorSet tex_get(void) {
+     if (w <= 0 || h <= 0 || w > 512 || h > 512) return s_white_set;
+@@ -4513,6 +5297,9 @@ static VkDescriptorSet tex_get(void) {
      TexMipKey mip;
      uint32_t mip_bytes[7] = {0};
      tex_mip_key(&mip);
@@ -1542,7 +1798,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (mip.max_level) {
          if (!tex_mip_chain_supported()) {
              /* gpu_state_unsupported_reason() routes these states to the software rasterizer. */
-@@ -4523,20 +5151,53 @@ static VkDescriptorSet tex_get(void) {
+@@ -4523,20 +5310,53 @@ static VkDescriptorSet tex_get(void) {
          tex_mip_targets_readback(&mip, mip_bytes);
      }
      uint32_t levels = mip.max_level + 1u;
@@ -1597,7 +1853,7 @@ index 92e5d2de..3ec5d2a6 100644
          }
          if (!e->content_valid && e->hash == hash && tex_shadow_matches(e)) {
              e->content_valid = 1;
-@@ -4545,15 +5206,21 @@ static VkDescriptorSet tex_get(void) {
+@@ -4545,29 +5365,41 @@ static VkDescriptorSet tex_get(void) {
              s_cnt_shadow_avoided++;
              if (sr_perf_enabled) sr_perf_texture_cache(1);
              if (xs_enabled()) tex_xs_retry(e, levels);
@@ -1620,7 +1876,10 @@ index 92e5d2de..3ec5d2a6 100644
              tex_shadow_release(e);
              return s_white_set;
          }
-@@ -4563,11 +5230,16 @@ static VkDescriptorSet tex_get(void) {
+         e->hash = hash;
++        e->amin = s_tex_decoded_amin;
+         e->content_valid = 1;
+         tex_note_valid();
          tex_shadow_store(e);
          e->pending = 1;
          s_cnt_texup++;
@@ -1638,8 +1897,11 @@ index 92e5d2de..3ec5d2a6 100644
      if (s_cpu_profile) s_cpu_profile_stats.texture_misses++;
  
      if (s_tex_n >= MAX_TEX) {
-@@ -4582,7 +5254,22 @@ static VkDescriptorSet tex_get(void) {
+@@ -4580,9 +5412,25 @@ static VkDescriptorSet tex_get(void) {
+                   &e->img, &e->mem, &e->view, &e->smp))
+         return s_white_set;
      if (!tex_decode_upload(e->img, w, h, levels)) return s_white_set;
++    e->amin = s_tex_decoded_amin;
      e->set = make_descriptor(e->view, e->smp, s_dpool_tex);
      if (!e->set) return s_white_set;
 +    TEX_HASH_NOW();
@@ -1661,7 +1923,7 @@ index 92e5d2de..3ec5d2a6 100644
      e->w = w; e->h = h;
      e->addr = s_ge->tex_addr;
      e->bytes = tex_source_size();
-@@ -4598,7 +5285,7 @@ static VkDescriptorSet tex_get(void) {
+@@ -4598,7 +5446,7 @@ static VkDescriptorSet tex_get(void) {
      s_cnt_texup++;
      s_tex_n++;
      tex_xs_note_upload(e, levels);   /* s_texscratch still holds level 0 when levels == 1 */
@@ -1670,7 +1932,7 @@ index 92e5d2de..3ec5d2a6 100644
  }
  
  /* ---- capture --------------------------------------------------------------------------- */
-@@ -4635,7 +5322,7 @@ static void uv_edge_axis(double e0, double e1, double c0, double c1, float *lo,
+@@ -4635,7 +5483,7 @@ static void uv_edge_axis(double e0, double e1, double c0, double c1, float *lo,
  
  /* Whether a primitive gets a range: textured, through mode, above 1x. */
  static int uv_edge_applies(int persp) {
@@ -1679,7 +1941,7 @@ index 92e5d2de..3ec5d2a6 100644
  }
  
  /* A triangle with a horizontal and a vertical leg (at its snapped, rasterised positions) whose u
-@@ -4785,17 +5472,23 @@ static int blend_needs_shader(uint32_t sfp, uint32_t dfp, uint32_t eq, uint32_t
+@@ -4785,17 +5633,23 @@ static int blend_needs_shader(uint32_t sfp, uint32_t dfp, uint32_t eq, uint32_t
   * (#1931). */
  enum { SFIX_NONE = -1, SFIX_KEEP = -2 };
  static int stencil_fixed_alpha(const GeState *g) {
@@ -1707,7 +1969,28 @@ index 92e5d2de..3ec5d2a6 100644
      return value;
  }
  
-@@ -4834,6 +5527,9 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -4817,6 +5671,20 @@ static Target *target_containing(uint32_t a) {
+ }
+ 
+ /* Build pipeline key + push constants for the current GE state. Always succeeds. */
++/* psp.frag's alpha test (ge.c alpha_test's order): the masked alpha against the masked reference */
++static int alpha_test_passes(uint32_t func, uint32_t av, uint32_t aref) {
++    switch (func) {
++    case 0: return 0;
++    case 1: return 1;
++    case 2: return av == aref;
++    case 3: return av != aref;
++    case 4: return av < aref;
++    case 5: return av <= aref;
++    case 6: return av > aref;
++    default: return av >= aref;
++    }
++}
++
+ static void build_state(int persp, int sprite, Batch *b) {
+     uint64_t key_started = cpu_profile_now();
+     if (s_cpu_profile) s_cpu_profile_stats.state_key_builds++;
+@@ -4834,6 +5702,9 @@ static void build_state(int persp, int sprite, Batch *b) {
      int sx2 = g->scis_x2 < FB_W - 1 ? g->scis_x2 : FB_W - 1;
      int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
      if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return; }   /* nothing drawable */
@@ -1717,7 +2000,7 @@ index 92e5d2de..3ec5d2a6 100644
      b->sx = sx1; b->sy = sy1; b->sw = sx2 - sx1 + 1; b->sh = sy2 - sy1 + 1;
  
      /* color write mask (partial-byte masks approximate: >= 0x80 disables the channel) */
-@@ -4871,9 +5567,31 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -4871,9 +5742,31 @@ static void build_state(int persp, int sprite, Batch *b) {
          int dual_fix = blend_dual_fix(sfp, dfp, g->blend_fixa, g->blend_fixb);
          /* A stencil-fail pixel keeps its colour, and the stored alpha is the stencil, not a
           * blend result: with the stencil test on, the shader blends too. */
@@ -1750,7 +2033,7 @@ index 92e5d2de..3ec5d2a6 100644
              if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_STATE, 1);
              if ((g->fbfmt & 3) != 3) {
                  if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_FB16, 1);
-@@ -4920,7 +5638,7 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -4920,7 +5813,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                  case 1:  k->eq = VK_BLEND_OP_SUBTRACT; break;
                  case 2:  k->eq = VK_BLEND_OP_REVERSE_SUBTRACT; break;
                  case 3:  k->eq = VK_BLEND_OP_MIN; break;      /* exact: factors ignored */
@@ -1759,7 +2042,7 @@ index 92e5d2de..3ec5d2a6 100644
                  default: k->eq = VK_BLEND_OP_ADD; break;
              }
          }
-@@ -4952,6 +5670,7 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -4952,6 +5845,7 @@ static void build_state(int persp, int sprite, Batch *b) {
      if (clear) flags |= F_CLEAR;
      if (persp && !(clear && sprite)) flags |= F_PERSP;   /* minz/maxz discard */
      if (persp && g->fog_enable && !clear) flags |= F_FOG;
@@ -1767,7 +2050,7 @@ index 92e5d2de..3ec5d2a6 100644
      b->pc.texsize[0] = b->pc.texsize[1] = 1.0f;
      if (textured) {
          flags |= F_TEX;
-@@ -4972,7 +5691,20 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -4972,7 +5866,20 @@ static void build_state(int persp, int sprite, Batch *b) {
      }
      /* Native 16-bit precision emulation: dither offset + lattice snap in the shader.
       * The dither matrix rides in the push constants (one packed row per int). */
@@ -1788,7 +2071,7 @@ index 92e5d2de..3ec5d2a6 100644
          flags |= F_DITHER;
          for (int row = 0; row < 4; row++)
              b->pc.dith[row] = (int32_t)((uint32_t)(uint8_t)g->dith[row][0]
-@@ -4982,18 +5714,31 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -4982,18 +5889,31 @@ static void build_state(int persp, int sprite, Batch *b) {
      }
      flags |= (int)(g->fbfmt & 3) << F_FMT_SHIFT;
      if (shblend) flags |= F_SHBLEND;
@@ -1822,7 +2105,15 @@ index 92e5d2de..3ec5d2a6 100644
  
      b->pc.cfg[1] = (int32_t)(((!clear && g->atest_enable) ? (g->atest & 0xFFFFFFu) : 1u /* ALWAYS */) |
                               (lodcfg << 24));
-@@ -5068,9 +5813,9 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -5011,6 +5931,7 @@ static void build_state(int persp, int sprite, Batch *b) {
+      * RAM-texture cache, or white for untextured */
+     b->dset = s_white_set;
+     b->tsrc = NULL; b->tsnap = 0; b->tvar = (uint8_t)filter_variant;
++    uint8_t tex_amin = 0;   /* the bound texture's lowest alpha: a render target's is not known */
+     if (textured) {
+         uint64_t lookup_started = cpu_profile_now();
+         Target *src = is_vram(g->tex_addr) ? target_containing(vram_off(g->tex_addr)) : NULL;
+@@ -5068,9 +5989,9 @@ static void build_state(int persp, int sprite, Batch *b) {
                  }
                  /* texel coords map 1:1 onto the 512x272 image, shifted by the sub-rect */
                  b->pc.texsize[0] = (float)FB_W;
@@ -1834,7 +2125,20 @@ index 92e5d2de..3ec5d2a6 100644
              } else {
                  /* incompatible stride/format reinterpretation, or mip levels: VRAM + decoder.
                   * A render target is drawn as the GE drew it: never from a scaled copy. */
-@@ -5099,7 +5844,18 @@ static void build_state(int persp, int sprite, Batch *b) {
+@@ -5078,10 +5999,12 @@ static void build_state(int persp, int sprite, Batch *b) {
+                                            tex_span_size(g->tex_bufw, g->tex_w, g->tex_h));
+                 s_tex_noscale = 1;
+                 b->dset = tex_get();
++                tex_amin = s_tex_bound_amin;
+                 s_tex_noscale = 0;
+             }
+         } else {
+             b->dset = tex_get();
++            tex_amin = s_tex_bound_amin;
+             /* A scaled copy (tex_scale.h) samples on its own texel lattice in psp.frag. */
+             if (s_tex_bound_scale > 1) {
+                 flags |= (s_tex_bound_scale - 1) << F_TSCALE_SHIFT;
+@@ -5099,7 +6022,45 @@ static void build_state(int persp, int sprite, Batch *b) {
          if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
          if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
      }
@@ -1850,10 +2154,37 @@ index 92e5d2de..3ec5d2a6 100644
 +        if (nodisc) b->key.discards = 0;
 +    }
 +    b->key.fcfg = (uint32_t)b->pc.cfg[0];
++    /* The alpha test's proof (alpha_proven), where it is the only test that can drop a fragment */
++    if (b->key.discards && !clear && g->atest_enable && !(flags & (F_CTEST | F_STENCIL))) {
++        const uint32_t at = g->atest & 0xFFFFFFu, afunc = at & 7u, amask = (at >> 16) & 0xFFu, aref = ((at >> 8) & 0xFFu) & amask;
++        uint32_t lo = 256u;   /* down from 255 while every value passes */
++        while (lo > 0u && alpha_test_passes(afunc, (lo - 1u) & amask, aref)) lo--;
++        if (lo < 256u) {
++            const uint32_t tf = g->tex_func & 7u;
++            b->apass = (uint16_t)lo;
++            b->atex = tex_amin;
++            /* psp.frag: untextured, decal or RGB-only, the vertex's alpha; replace, the texture's; else their product */
++            b->aproof = !(flags & F_TEX) || tf == 1u || !(flags & F_RGBA) ? 1u : tf == 3u ? 2u : 3u;
++        }
++    }
++}
++
++/* A draw none of whose fragments the alpha test can fail drops none: its pipeline compiles no discard (on a tile-based GPU a
++ * discard in a depth-writing draw makes it punch-through, which stops hidden-surface removal for what is drawn after it) and
++ * the test is off. vmin: the lowest alpha the draw's vertices carry. The bound is one step below the lowest the arithmetic
++ * gives: interpolation and filtering stay between their ends, and psp.frag's float rounding moves a value by less than one. */
++static inline void alpha_proven(Batch *b, int vmin) {
++    if (!b->aproof) return;
++    const uint32_t v = vmin < 0 ? 0u : vmin > 255 ? 255u : (uint32_t)vmin;
++    const uint32_t a = b->aproof == 1u ? v : b->aproof == 2u ? b->atex : v * b->atex / 255u;
++    if (!a || a - 1u < b->apass) return;
++    b->key.discards = 0;
++    b->pc.cfg[1] = (int32_t)(((uint32_t)b->pc.cfg[1] & ~7u) | 1u);   /* ALWAYS */
++    s_dev_aproven++;
  }
  
  /* ---- built-state template (state rebuilt per CHANGE, not per primitive) ------------------ */
-@@ -5173,6 +5929,7 @@ static void state_get(int persp, int sprite, Batch *out) {
+@@ -5173,6 +6134,7 @@ static void state_get(int persp, int sprite, Batch *out) {
      if (s_tmpl_ok && serial == s_snapst_serial && s_snapst.persp == persp &&
          s_snapst.sprite == sprite && s_snapst.flushgen == s_flushgen) {
          *out = s_tmpl;
@@ -1861,7 +2192,7 @@ index 92e5d2de..3ec5d2a6 100644
          if (s_cpu_profile) s_cpu_profile_stats.state_cache_hits++;
          cpu_profile_add(GEGPU_CPU_STATE_PREP, prep_started);
          return;
-@@ -5195,6 +5952,7 @@ static void state_get(int persp, int sprite, Batch *out) {
+@@ -5195,6 +6157,7 @@ static void state_get(int persp, int sprite, Batch *out) {
      snap_fill(&s_snapst, persp, sprite);  /* re-fill: build_state may have submitted */
      s_snapst_serial = serial;             /* build_state runs no GE command */
      s_tmpl_ok = 1;
@@ -1869,7 +2200,7 @@ index 92e5d2de..3ec5d2a6 100644
      *out = s_tmpl;
      if (s_cpu_profile) {
          /* Count one state-preparation operation per state_get(), not one per timed
-@@ -5240,7 +5998,7 @@ static void append_wing(Batch *b, uint32_t first, uint32_t count) {
+@@ -5240,7 +6203,7 @@ static void append_wing(Batch *b, uint32_t first, uint32_t count) {
              !memcmp(&last->key, &b->key, sizeof(b->key)) &&
              last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
              !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
@@ -1878,7 +2209,7 @@ index 92e5d2de..3ec5d2a6 100644
              last->count += count;
              return;
          }
-@@ -5268,7 +6026,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
+@@ -5268,7 +6231,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
              !memcmp(&last->key, &b->key, sizeof(b->key)) &&
              last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
              !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
@@ -1887,7 +2218,7 @@ index 92e5d2de..3ec5d2a6 100644
              if (!self_dep || !snap_rect_overlap(&s_tail_prims, &prim)) {
                  last->count += count;
                  if (self_dep) snap_rect_union(&s_tail_prims, &prim);
-@@ -5322,6 +6080,14 @@ static int stencil_gpu_supported(void) {
+@@ -5322,6 +6285,14 @@ static int stencil_gpu_supported(void) {
  }
  
  static int gpu_state_unsupported_reason(void) {
@@ -1902,7 +2233,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (!stencil_gpu_supported()) return GEGPU_FALLBACK_STENCIL;
      if (s_ge->color_test_enable) return GEGPU_FALLBACK_COLOR_TEST;
      if (s_ge->logic_op_enable) return GEGPU_FALLBACK_LOGIC_OP;
-@@ -5338,8 +6104,26 @@ static int gpu_state_unsupported_reason(void) {
+@@ -5338,8 +6309,26 @@ static int gpu_state_unsupported_reason(void) {
  /* `forced` is the reason a primitive kind always falls back (lines, points), or -1 for one
   * that falls back only under an unsupported state. */
  static int software_fallback_begin(int forced) {
@@ -1929,7 +2260,7 @@ index 92e5d2de..3ec5d2a6 100644
      s_replay_stats.fallback_prims++;
      if (s_nbatch&&!submit_pending()) return 1;
  
-@@ -5449,6 +6233,7 @@ static void wing_release(WingEnt *w) {
+@@ -5449,6 +6438,7 @@ static void wing_release(WingEnt *w) {
      (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
      if (s_snap_src == &w->t) s_snap_src = NULL;
      if (w->t.fb) vkDestroyFramebuffer(s_dev, w->t.fb, NULL);
@@ -1937,7 +2268,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (w->t.view) vkDestroyImageView(s_dev, w->t.view, NULL);
      if (w->t.img) vkDestroyImage(s_dev, w->t.img, NULL);
      if (w->t.mem) vkFreeMemory(s_dev, w->t.mem, NULL);
-@@ -5579,6 +6364,50 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
+@@ -5579,6 +6569,50 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
      cpu_profile_hook_enter();
      { const GeVtx *vv[3] = { A, B, C };
        if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
@@ -1988,7 +2319,7 @@ index 92e5d2de..3ec5d2a6 100644
      Batch b;
      if (__builtin_expect(s_wing_dst != NULL, 0)) {
          if (!wing_state(persp, 0, &b)) return cpu_profile_hook_leave(1);
-@@ -5601,6 +6430,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
+@@ -5601,6 +6635,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
          s_tri_state.target = s_cur;
          s_tri_state.batch = b;
      }
@@ -1996,7 +2327,15 @@ index 92e5d2de..3ec5d2a6 100644
      const int s2d = smart2d_candidate(&b), xs1 = xs_onetoone_candidate(&b);
      if (s2d || xs1) {
          const float x[3] = { A->x, B->x, C->x }, y[3] = { A->y, B->y, C->y };
-@@ -5638,31 +6468,155 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
+@@ -5625,6 +6660,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
+     put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a);
+     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+     cpu_profile_vertex_done(vertex_started, 3);
++    alpha_proven(&b, ca->a < cb->a ? (ca->a < C->a ? ca->a : C->a) : (cb->a < C->a ? cb->a : C->a));
+     append(&b, first, 3);
+     if (!s_wing_dst) {   /* a wing canvas draw is not the target's: no count, no HUD box */
+         s_cnt_tri++;
+@@ -5638,31 +6674,155 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
  /* GPU transform and lighting (#318). The arenas exist only once a PRIM has arrived: the
   * route is opt-in, and a default run allocates nothing for it. */
  static int tnl_alloc(void) {
@@ -2161,7 +2500,13 @@ index 92e5d2de..3ec5d2a6 100644
  /* ge.c proved the PRIM's triangles reach the rasterizer from psp_tnl.vert with the bits its
   * own T&L and hook_tri would give them; the fragment state and batching are hook_tri's. */
  static int hook_tnl_prim(const GeTnlPrim *p) {
-@@ -5698,17 +6652,125 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
+@@ -5695,20 +6855,131 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
+     state_get(1, 0, &b);
+     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
+     b.key.tnl = 1;
++    if (p->ring) memcpy(b.key.vcfg, p->vcfg, sizeof b.key.vcfg);
++    else ge_tnl_vcfg(p->params, b.key.vcfg);
++    alpha_proven(&b, (int)p->amin);
      /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
       * draw exactly as it does when GPU T&L is off. */
      if (!begin_target()) return cpu_profile_hook_leave(0);
@@ -2204,12 +2549,6 @@ index 92e5d2de..3ec5d2a6 100644
 +    if (!s_ntnl && !s_ntnli && !s_ntnlp && !s_nraw) stage_open(p->raw_bytes, p->nrefs, nv);
 +    if (s_ntnl + p->nrefs > s_cap_t || s_ntnli + nv > s_cap_i || s_ntnlp >= s_cap_p ||
 +        s_ntnlb >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 1 || ((s_nraw + 3u) & ~3u) + p->raw_bytes > s_cap_r) {
-+        submit_pending();
-+        if (!s_ntnl && !s_ntnli && !s_ntnlp && !s_nraw) stage_open(p->raw_bytes, p->nrefs, nv);
-+    }
-+#else
-+    if (s_ntnl + p->nrefs > MAX_TNL_VERTS || s_ntnli + nv > MAX_TNL_VERTS || s_ntnlp >= MAX_TNL_PARAMS ||
-+        s_ntnlb >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 1 || ((s_nraw + 3u) & ~3u) + p->raw_bytes > TNL_RAW_BYTES)
          submit_pending();
 -    const uint32_t pi = s_ntnlp++;
 -    s_tnl_pcpu[pi] = *p->params;
@@ -2220,6 +2559,12 @@ index 92e5d2de..3ec5d2a6 100644
 -        o->param = pi;
 -    }
 -    s_tnl_box[pi] = (TnlBox){ first, s_ntnl, p->box[0], p->box[1], p->box[2], p->box[3] };
++        if (!s_ntnl && !s_ntnli && !s_ntnlp && !s_nraw) stage_open(p->raw_bytes, p->nrefs, nv);
++    }
++#else
++    if (s_ntnl + p->nrefs > MAX_TNL_VERTS || s_ntnli + nv > MAX_TNL_VERTS || s_ntnlp >= MAX_TNL_PARAMS ||
++        s_ntnlb >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 1 || ((s_nraw + 3u) & ~3u) + p->raw_bytes > TNL_RAW_BYTES)
++        submit_pending();
 +#endif
 +    /* the previous PRIM's record when the T&L state is the same (an object's PRIMs): one 1 KB
 +     * record per object to stage and upload, not one per PRIM */
@@ -2297,7 +2642,7 @@ index 92e5d2de..3ec5d2a6 100644
      append(&b, first, nv);
      s_cnt_tnl_prims++;
      s_cnt_tnl_tris += p->ntri;
-@@ -5746,6 +6808,38 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
+@@ -5746,6 +7017,38 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
      float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
      if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);
@@ -2336,7 +2681,7 @@ index 92e5d2de..3ec5d2a6 100644
  
      float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
      if (persp) {
-@@ -5772,8 +6866,24 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
+@@ -5772,8 +7075,24 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
              if (xs1) xs_onetoone_plain(&b);
          }
      }
@@ -2362,7 +2707,15 @@ index 92e5d2de..3ec5d2a6 100644
          sprite_nearest_axis(&ua, &ub, xb - xa);
          sprite_nearest_axis(&va, &vb, yb - ya);
      }
-@@ -5901,6 +7011,9 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
+@@ -5796,6 +7115,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
+     put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+     cpu_profile_vertex_done(vertex_started, 6);
++    alpha_proven(&b, a);
+     append(&b, first, 6);
+     if (!s_wing_dst) {
+         s_cnt_spr++;
+@@ -5901,6 +7221,9 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
              if (e->content_valid) {
                  s_cnt_tex_invalidations++;
                  e->content_valid = 0;
@@ -2372,7 +2725,7 @@ index 92e5d2de..3ec5d2a6 100644
              }
              /* The cached state template carries this texture's descriptor, and a draw
               * with unchanged GE registers takes the template fast path in state_get
-@@ -5942,7 +7055,26 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
+@@ -5942,7 +7265,26 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
  }
  
  static int hook_vram_read(uint32_t addr, uint32_t bytes) {
@@ -2399,7 +2752,7 @@ index 92e5d2de..3ec5d2a6 100644
      uint64_t read0 = SR_PHYS(addr);
      uint64_t read1 = read0 + bytes;
      /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
-@@ -5972,6 +7104,12 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
+@@ -5972,6 +7314,12 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
  }
  
  static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
@@ -2412,7 +2765,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (!s_ready || !is_vram(addr)) return 1;
      if (s_nbatch && !submit_pending()) return 0;
      for (int i = 0; i < MAX_DEP; i++) {
-@@ -5983,6 +7121,9 @@ static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
+@@ -5983,6 +7331,9 @@ static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
  }
  
  static int hook_vram_pending(void) {
@@ -2422,7 +2775,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (s_nbatch) return 1;
      for (int i = 0; i < MAX_TGT; i++) {
          const Target *t = &s_tgts[i];
-@@ -6033,11 +7174,32 @@ static int hook_xfer(uint32_t startdata) {
+@@ -6033,11 +7384,32 @@ static int hook_xfer(uint32_t startdata) {
      ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
      ic.srcSubresource.layerCount = 1;
      ic.dstSubresource = ic.srcSubresource;
@@ -2460,7 +2813,7 @@ index 92e5d2de..3ec5d2a6 100644
      to_layout(s_cmd, dst->img, VK_IMAGE_ASPECT_COLOR_BIT, &dst->layout,
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
      /* The same copy between the twins, at the twin's scale, when the source twin is in step. */
-@@ -6099,6 +7261,9 @@ int gegpu_replay_reset(void) {
+@@ -6099,6 +7471,9 @@ int gegpu_replay_reset(void) {
      }
      for (int i = 0; i < MAX_DEP; i++) s_deps[i].cpu_dirty = 1;
      for (int i = 0; i < s_tex_n; i++) s_tex[i].content_valid = 0;
@@ -2470,7 +2823,7 @@ index 92e5d2de..3ec5d2a6 100644
      s_cur = NULL;
      s_snap_src = NULL;
      s_snap_srcgen = 0;
-@@ -6139,6 +7304,26 @@ static void gpu_replay_snapshot(uint64_t out[SR_PERF_GPU_REPLAY_COUNT]) {
+@@ -6139,6 +7514,26 @@ static void gpu_replay_snapshot(uint64_t out[SR_PERF_GPU_REPLAY_COUNT]) {
          out[SR_PERF_GPU_FALLBACK_STENCIL + i] = s.fallback_readbacks[i];
  }
  
@@ -2497,7 +2850,7 @@ index 92e5d2de..3ec5d2a6 100644
  void gegpu_cpu_profile_stats_get(GeGpuCpuProfileStats *out) {
      if (out) *out = s_cpu_profile_stats;
  }
-@@ -6193,6 +7378,15 @@ static int present_scale(const Target *t) {
+@@ -6193,6 +7588,15 @@ static int present_scale(const Target *t) {
      return t->tshow ? s_tscale : s_scale;
  }
  
@@ -2513,7 +2866,7 @@ index 92e5d2de..3ec5d2a6 100644
  /* ---- widescreen Fill: the presented picture (#1881) -------------------------------------------
   * With Fill on, gegpu_present shows one (480 + 2D) x 272 image at the shown image's scale: the
   * left wing (canvas columns [0, D)), the frame's 480 columns, then the right wing (canvas columns
-@@ -6202,6 +7396,7 @@ static int present_scale(const Target *t) {
+@@ -6202,6 +7606,7 @@ static int present_scale(const Target *t) {
   * canvases are only read. Blits copy 1:1 with nearest filtering, so a twin in another colour
   * format than the canvases' RGBA8 still converts exactly. */
  static VkImage        s_wide_img;
@@ -2521,7 +2874,7 @@ index 92e5d2de..3ec5d2a6 100644
  static VkDeviceMemory s_wide_mem;
  static VkImageLayout  s_wide_layout;
  static uint32_t       s_wide_w, s_wide_h;
-@@ -6210,6 +7405,8 @@ static unsigned long  s_cnt_wide_present = 0, s_cnt_wide_black = 0;
+@@ -6210,6 +7615,8 @@ static unsigned long  s_cnt_wide_present = 0, s_cnt_wide_black = 0;
  static void wide_image_free(int wait_presents) {
      if (s_wide_img || s_wide_mem) (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
      if (s_wide_img && wait_presents) (void)sdl3vk_wait_image((void *)s_wide_img);
@@ -2530,7 +2883,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (s_wide_img) vkDestroyImage(s_dev, s_wide_img, NULL);
      if (s_wide_mem) vkFreeMemory(s_dev, s_wide_mem, NULL);
      s_wide_img = VK_NULL_HANDLE;
-@@ -6239,13 +7436,23 @@ static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h)
+@@ -6239,13 +7646,23 @@ static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h)
      const int d = ge_wide_wing();
      if (d <= 0) return VK_NULL_HANDLE;
      const int sc = present_scale(t);
@@ -2555,7 +2908,7 @@ index 92e5d2de..3ec5d2a6 100644
              static int reported = 0;
              if (!reported) {
                  reported = 1;
-@@ -6294,9 +7501,11 @@ static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h)
+@@ -6294,9 +7711,11 @@ static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h)
                               0, 0, NULL, 0, NULL, 1, &mb);
          s_cnt_wide_black++;
      }
@@ -2569,7 +2922,15 @@ index 92e5d2de..3ec5d2a6 100644
      if (!cmd_batch_record(SR_PERF_GE_TARGET_READBACK_TRANSITION) || !cmd_batch_flush())
          return VK_NULL_HANDLE;
      s_cnt_wide_present++;
-@@ -6380,9 +7589,18 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
+@@ -6345,6 +7764,7 @@ static int gegpu_wide_present_read(uint32_t fbaddr, int fmt, uint32_t stride, ui
+ #endif
+ 
+ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
++    pcache_save_due();
+     {
+         static int dbg = -1;
+         if (dbg < 0) dbg = getenv("SR_GPU_PRESENT_DBG") ? 1 : 0;
+@@ -6380,9 +7800,18 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
          ace_hud_present((int)(t - s_tgts), shown, t->dep ? t->dep->img : VK_NULL_HANDLE,
                          t->dep ? t->dep->layout : VK_IMAGE_LAYOUT_UNDEFINED, (int)SCL_W, (int)SCL_H,
                          t->dep ? t->dep->hud_zgen : 0u);
@@ -2589,7 +2950,7 @@ index 92e5d2de..3ec5d2a6 100644
      /* The frame was shown: its next draw begins a new frame, which clears its canvas first.
       * Presenting it again before then keeps its wings. */
      if (pr == GEGPU_PRESENT_SHOWN) ge_wide_shown(fbaddr);
-@@ -6499,7 +7717,7 @@ int gegpu_wide_read(uint32_t fb, uint32_t *rgba) {
+@@ -6499,7 +7928,7 @@ int gegpu_wide_read(uint32_t fb, uint32_t *rgba) {
      const uint32_t *src = (const uint32_t *)s_xfer_map;
      for (uint32_t y = 0; y < FB_H; y++)
          for (uint32_t x = 0; x < FB_W; x++)
@@ -2598,7 +2959,7 @@ index 92e5d2de..3ec5d2a6 100644
      return 1;
  }
  
-@@ -6531,6 +7749,9 @@ void gegpu_ace_stats(GeGpuAceStats *out) {
+@@ -6531,6 +7960,9 @@ void gegpu_ace_stats(GeGpuAceStats *out) {
  /* Make the run's twin resources (s_twin). Called by gegpu_init before any target exists; a
   * failure leaves the twin off. `color`: the twin's pass skips dither and the 16-bit colour snap. */
  static int twin_init(int color) {
@@ -2608,7 +2969,7 @@ index 92e5d2de..3ec5d2a6 100644
      VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                    TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u };
      VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-@@ -6581,7 +7802,11 @@ int gegpu_init(void) {
+@@ -6581,7 +8013,11 @@ int gegpu_init(void) {
      s_pdev  = (VkPhysicalDevice)vi.physical;
      s_dev   = (VkDevice)vi.device;
      s_queue = (VkQueue)vi.queue;
@@ -2620,7 +2981,7 @@ index 92e5d2de..3ec5d2a6 100644
      s_zbuf  = ge_zbuf_ptr();
      {
          const char *lg = getenv("SR_GPU_LOG");
-@@ -6613,8 +7838,44 @@ int gegpu_init(void) {
+@@ -6613,8 +8049,44 @@ int gegpu_init(void) {
          }
          s_scale = sr_parse_render_scale(getenv("SR_GPU_SCALE"),
                                          getenv("SR_RESOLUTION_SCALE"), MAX_SCALE);
@@ -2667,7 +3028,7 @@ index 92e5d2de..3ec5d2a6 100644
      }
  
      VkPhysicalDeviceProperties props;
-@@ -6637,6 +7898,9 @@ int gegpu_init(void) {
+@@ -6637,6 +8109,9 @@ int gegpu_init(void) {
          } else if (twin_req && !g_ace_on) {
              fprintf(stderr, "TWIN: off (the host twin needs Ace Mode)\n");
              twin_req = 0;
@@ -2677,7 +3038,7 @@ index 92e5d2de..3ec5d2a6 100644
          }
          const char *cap = getenv("SR_GPU_TWIN_CAPTURE");
          s_twin_authentic_shown = cap && strcmp(cap, "authentic") == 0;
-@@ -6654,6 +7918,14 @@ int gegpu_init(void) {
+@@ -6654,6 +8129,14 @@ int gegpu_init(void) {
          }
      }
      s_xfer_align = props.limits.optimalBufferCopyOffsetAlignment;
@@ -2692,7 +3053,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (s_xfer_align < 4) s_xfer_align = 4;
  
      VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
-@@ -6688,16 +7960,40 @@ int gegpu_init(void) {
+@@ -6688,16 +8171,46 @@ int gegpu_init(void) {
      at[1].format = VK_FORMAT_D16_UNORM;
      at[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
      at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -2723,6 +3084,12 @@ index 92e5d2de..3ec5d2a6 100644
      rpc.subpassCount = 1; rpc.pSubpasses = &sub;
 +    rpc.dependencyCount = 1; rpc.pDependencies = &self;
      VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
++    for (int m = 1; m < 4; m++) {   /* clear_fold's: the same pass, its load clearing the colour, the depth or both */
++        at[0].loadOp = (m & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
++        at[1].loadOp = (m & 2) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
++        VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp_clear[m]));
++    }
++    at[0].loadOp = at[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 +    if (getenv("DSP_LOADOPS")) {
 +        at[0].loadOp = at[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 +        at[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -2734,7 +3101,7 @@ index 92e5d2de..3ec5d2a6 100644
  
      /* the transfer staging buffer must hold one full SCALED color image */
      VkDeviceSize xfer_bytes = (VkDeviceSize)SCL_W * SCL_H * 4u;
-@@ -6721,6 +8017,7 @@ int gegpu_init(void) {
+@@ -6721,6 +8234,7 @@ int gegpu_init(void) {
      VkDescriptorSetLayoutCreateInfo dlc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
      dlc.bindingCount = 1; dlc.pBindings = &db;
      VKC(vkCreateDescriptorSetLayout(s_dev, &dlc, NULL, &s_dlayout));
@@ -2742,7 +3109,7 @@ index 92e5d2de..3ec5d2a6 100644
      VKC(vkCreateDescriptorSetLayout(s_dev, &dlc, NULL, &s_dst_dlayout));
  
  
-@@ -6749,21 +8046,34 @@ int gegpu_init(void) {
+@@ -6749,21 +8263,34 @@ int gegpu_init(void) {
      dpc.maxSets = FIXED_FILTER_DESCRIPTOR_SETS + 1u; dpc.pPoolSizes = &dpsf;
      dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
      VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
@@ -2784,7 +3151,7 @@ index 92e5d2de..3ec5d2a6 100644
      VkDescriptorSetLayout set_layouts[3] = { s_dlayout, s_tnl_dlayout, s_dst_dlayout };
      VkPipelineLayoutCreateInfo plc = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
      plc.setLayoutCount = 3; plc.pSetLayouts = set_layouts;
-@@ -6780,6 +8090,9 @@ int gegpu_init(void) {
+@@ -6780,6 +8307,9 @@ int gegpu_init(void) {
       * shaderDenormPreserveFloat32. Without them there is no T&L stage: hook_tnl_prim declines
       * and ge.c keeps T&L. */
      s_vs_tnl = VK_NULL_HANDLE;
@@ -2794,7 +3161,7 @@ index 92e5d2de..3ec5d2a6 100644
      if (vi.denorm_preserve_f32) {
          smc.codeSize = sizeof(k_tnl_vert_spv); smc.pCode = k_tnl_vert_spv;
          VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_vs_tnl));
-@@ -6819,8 +8132,7 @@ int gegpu_init(void) {
+@@ -6819,8 +8349,7 @@ int gegpu_init(void) {
          s_snap_set[i] = make_descriptor(s_snap_view, s_smp[i], s_dpool_fix);
          if (!s_snap_set[i]) return 0;
      }
@@ -2804,7 +3171,7 @@ index 92e5d2de..3ec5d2a6 100644
      /* The host twin (32-bit colour, #2050), decided above. */
      if (twin_req && !twin_init(twin_req == 1)) {
          fprintf(stderr, "TWIN: unavailable (the GPU could not make it): native colour at render "
-@@ -6850,6 +8162,9 @@ int gegpu_init(void) {
+@@ -6850,6 +8379,9 @@ int gegpu_init(void) {
      s_readback_commit_failures = 0;
      s_ready = 1;
      ge_set_gpu_hooks(&k_hooks);
@@ -2814,7 +3181,7 @@ index 92e5d2de..3ec5d2a6 100644
      fprintf(stderr, "gegpu: full GPU GE active (persistent targets, %s, no software fallback)\n",
              s_async_submit ? "8-slot async render/snapshot batching" : "exact synchronous submits");
      if (s_cpu_profile)
-@@ -6877,7 +8192,14 @@ void gegpu_shutdown(void) {
+@@ -6877,7 +8409,14 @@ void gegpu_shutdown(void) {
      /* Presentation uses the same device but owns separate fences/semaphores. Shutdown is
       * a real resource-lifetime boundary, so retire all device work before destroying any
       * object that a recorded command or descriptor can reference. */
@@ -2829,7 +3196,7 @@ index 92e5d2de..3ec5d2a6 100644
      stats_emit(1);
      pcache_close(1);   /* the device is idle: every pipeline this run made is in the cache */
      if (s_ts_on) {
-@@ -6927,6 +8249,10 @@ void gegpu_shutdown(void) {
+@@ -6927,6 +8466,10 @@ void gegpu_shutdown(void) {
          tex_xs_free(e);
      }
      s_tex_n = 0;
@@ -2840,7 +3207,7 @@ index 92e5d2de..3ec5d2a6 100644
      const int had_repl = s_repl != NULL;
      tex_repl_shutdown();   /* the exit line, the pack closed; the scaled-copy machinery it used goes next */
      if (had_repl && !s_xs_factor && !s_xs_smart2d) nk_tex_scale_shutdown();
-@@ -6944,6 +8270,7 @@ void gegpu_shutdown(void) {
+@@ -6944,6 +8487,7 @@ void gegpu_shutdown(void) {
      for (int i = 0; i < s_pipe_n; i++)
          if (s_pipes[i].pipe) vkDestroyPipeline(s_dev, s_pipes[i].pipe, NULL);
      s_pipe_n = 0;
@@ -2848,7 +3215,7 @@ index 92e5d2de..3ec5d2a6 100644
      free(s_pipes);
      s_pipes = NULL;
      s_pipe_cap = 0;
-@@ -6985,6 +8312,12 @@ void gegpu_shutdown(void) {
+@@ -6985,6 +8529,12 @@ void gegpu_shutdown(void) {
          if (slot->tmap) vkUnmapMemory(s_dev, slot->tbuf_mem);
          if (slot->tbuf) vkDestroyBuffer(s_dev, slot->tbuf, NULL);
          if (slot->tbuf_mem) vkFreeMemory(s_dev, slot->tbuf_mem, NULL);
@@ -2861,7 +3228,7 @@ index 92e5d2de..3ec5d2a6 100644
          if (slot->pmap) vkUnmapMemory(s_dev, slot->pbuf_mem);
          if (slot->pbuf) vkDestroyBuffer(s_dev, slot->pbuf, NULL);
          if (slot->pbuf_mem) vkFreeMemory(s_dev, slot->pbuf_mem, NULL);
-@@ -7006,11 +8339,17 @@ void gegpu_shutdown(void) {
+@@ -7006,11 +8556,21 @@ void gegpu_shutdown(void) {
      if (s_tnl_dpool) vkDestroyDescriptorPool(s_dev, s_tnl_dpool, NULL);
      if (s_tnl_dlayout) vkDestroyDescriptorSetLayout(s_dev, s_tnl_dlayout, NULL);
      s_vs_tnl = VK_NULL_HANDLE; s_tnl_dpool = VK_NULL_HANDLE; s_tnl_dlayout = VK_NULL_HANDLE;
@@ -2878,6 +3245,10 @@ index 92e5d2de..3ec5d2a6 100644
      if (s_rp) vkDestroyRenderPass(s_dev, s_rp, NULL);
 +    if (s_rp_dev_fresh) vkDestroyRenderPass(s_dev, s_rp_dev_fresh, NULL);
 +    s_rp_dev_fresh = VK_NULL_HANDLE;
++    for (int m = 1; m < 4; m++) {
++        if (s_rp_clear[m]) vkDestroyRenderPass(s_dev, s_rp_clear[m], NULL);
++        s_rp_clear[m] = VK_NULL_HANDLE;
++    }
      if (s_dlayout) vkDestroyDescriptorSetLayout(s_dev, s_dlayout, NULL);
      if (s_dst_dlayout) vkDestroyDescriptorSetLayout(s_dev, s_dst_dlayout, NULL);
      s_dst_dlayout = VK_NULL_HANDLE;
