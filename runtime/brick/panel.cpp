@@ -529,11 +529,28 @@ void Panel::showLoop()
 		shownPage = (int)frame.page;
 		{	// the panel's real period, from flips one refresh apart (a pan returns just after the vblank it waited for)
 			const double nominal = 1e9 / (double)refresh;
+			// what the player saw, in the log every 5 s: new frames flipped, and refreshes that showed the frame before again
+			// (a gap between flips of more than a refresh and a half; frames given up never reach the panel)
+			static unsigned flips, repeats;
+			static std::chrono::steady_clock::time_point countFrom;
 			if (havePan)
 			{
 				const double dt = std::chrono::duration<double, std::nano>(panned - lastPan).count();
 				if (dt > 0.85 * nominal && dt < 1.15 * nominal)
 					periodEst = periodEst > 0.0 ? periodEst + (dt - periodEst) / 64.0 : dt;
+				if (dt > 1.5 * nominal && dt < 1e9)
+					repeats += (unsigned)std::lround(dt / nominal) - 1u;
+			}
+			else
+				countFrom = panned;
+			flips++;
+			const double span = std::chrono::duration<double>(panned - countFrom).count();
+			if (span >= 5.0)
+			{
+				DS_LOG("panel: %u new frames in %.2f s (%.1f a second), %u refreshes showed the frame before again", flips, span,
+						flips / span, repeats);
+				flips = repeats = 0;
+				countFrom = panned;
 			}
 			lastPan = panned;
 			havePan = true;

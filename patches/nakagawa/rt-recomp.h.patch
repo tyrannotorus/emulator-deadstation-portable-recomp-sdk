@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.h b/src/rt/recomp.h
-index 5ec189af..c12e2068 100644
+index 5ec189af..97512c74 100644
 --- a/src/rt/recomp.h
 +++ b/src/rt/recomp.h
 @@ -269,6 +269,27 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
@@ -479,7 +479,7 @@ index 5ec189af..c12e2068 100644
  }
  /* A recorded transfer must never survive to a yield, syscall or new dispatch. */
  static inline void sr_tail_assert_empty(const char *where) {
-@@ -2255,6 +2514,33 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2255,6 +2514,64 @@ uint64_t sr_profile_test_lookup_drops(void);
  #define SR_VERIFY_NOTE_YIELD() ((void)0)
  #endif
  
@@ -509,11 +509,42 @@ index 5ec189af..c12e2068 100644
 +        RL \
 +    } \
 +} while (0)
++/* A loop's yield (tools/native_calls.py): the function's back-edges count down a C local (SR_LOOP_BATCH_DECL, on its first
++ * line) and only every SR_LOOP_BATCH-th reaches the slice counter, charged that many yields: no load and store of the counter
++ * chained through memory at each iteration. The preemption timer's end of a slice is seen at most SR_LOOP_BATCH back-edges
++ * later. Verification builds yield at every back-edge, as before. */
++#ifndef SR_VERIFY
++#define SR_LOOP_BATCH 8u
++#define SR_LOOP_BATCH_DECL uint32_t _sr_lb = SR_LOOP_BATCH;
++#define SR_LOOP_YIELD_N(s, target_pc, WB, RL) do { \
++    const uint32_t _sr_slice = (uint32_t)atomic_load_explicit(&sr_timeslice, memory_order_relaxed); \
++    atomic_store_explicit(&sr_timeslice, (int_least32_t)(_sr_slice - SR_LOOP_BATCH), memory_order_relaxed); \
++    if (__builtin_expect((int32_t)_sr_slice <= (int32_t)SR_LOOP_BATCH, 0) && sr_sched_on) { \
++        WB \
++        (s)->pc = (target_pc); \
++        SR_VERIFY_NOTE_YIELD(); \
++        sr_yield(s); \
++        RL \
++    } \
++} while (0)
++#define SR_LOOP_YIELD(s, target_pc) do { \
++    if (__builtin_expect(--_sr_lb == 0u, 0)) { _sr_lb = SR_LOOP_BATCH; SR_LOOP_YIELD_N(s, target_pc, , ); } \
++} while (0)
++#define SR_LOOP_YIELD_SYNC(s, target_pc, WB, RL) do { \
++    if (__builtin_expect(--_sr_lb == 0u, 0)) { _sr_lb = SR_LOOP_BATCH; SR_LOOP_YIELD_N(s, target_pc, WB, RL); } \
++} while (0)
 +#else
++#define SR_LOOP_BATCH_DECL
++#define SR_LOOP_YIELD(s, target_pc) SR_YIELD(s, target_pc)
++#define SR_LOOP_YIELD_SYNC(s, target_pc, WB, RL) SR_YIELD_SYNC(s, target_pc, WB, RL)
++#endif
++#else
++#define SR_LOOP_BATCH_DECL
++#define SR_LOOP_YIELD(s, target_pc) SR_YIELD(s, target_pc)
  #define SR_YIELD(s, target_pc) do { \
      if (__builtin_expect(g_prof_enabled, 0)) { \
          sr_profile_block(target_pc); \
-@@ -2267,6 +2553,7 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2267,6 +2584,7 @@ uint64_t sr_profile_test_lookup_drops(void);
          } \
      } \
  } while (0)

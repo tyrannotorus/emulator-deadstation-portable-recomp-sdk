@@ -23,6 +23,10 @@ A static tail transfer (a `j` to another body, a fall-through into one) is recor
 runs the target (no host stack growth for a guest loop of transfers). The pass makes each one SR_TAIL_CALL (recomp.h): a
 native tail call (clang musttail) when the body hands on no guest frame ($sp back at its entry value), the record otherwise.
 
+A loop's yield (SR_YIELD before a backward goto) becomes SR_LOOP_YIELD (recomp.h): a countdown in a C local of the function
+(declared on its first line, SR_LOOP_BATCH_DECL) that reaches the slice counter once every SR_LOOP_BATCH back-edges and charges it
+that many, instead of a load and a store of the counter at every iteration (a chain through memory in a tight loop).
+
 Each chunk keeps its line count (sample profiles are keyed on lines): the wrappers go after its last line. Every pattern is
 checked; anything unexpected stops the pass with the file unchanged.
 
@@ -46,8 +50,10 @@ WRITE_AFTER = re.compile(r'\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)')
 SCALARS = {'hi': 64, 'lo': 65, 'fpcond': 66, 'fcr31': 67}
 ALL_REGISTERS = (1 << 68) - 1
 # helpers a leaf hands `s` to that touch no guest register (the rest may touch any)
-PLAIN_HELPERS = {'SR_YIELD', 'sr_vread', 'sr_vwrite', 'SR_CODE_POINTER', 'sr_begin', 'sr_end', 'SR_AOT_RETURN_CAPTURE'}
+PLAIN_HELPERS = {'SR_YIELD', 'SR_LOOP_YIELD', 'sr_vread', 'sr_vwrite', 'SR_CODE_POINTER', 'sr_begin', 'sr_end', 'SR_AOT_RETURN_CAPTURE'}
 YIELD_LINE = re.compile(r'^    SR_YIELD\(s, 0x[0-9a-f]+u\);$', re.M)
+LOOP_YIELD = re.compile(r'\bSR_YIELD\(s, (0x[0-9a-f]+u)\); goto ')
+HEADER = re.compile(r'^(void f_[0-9a-f]{8}\(CpuState \*s\) \{)\n')
 NOT_IN_A_LEAF = ('_nk_rb', 'SrAotReturnBoundary', 'dispatch_', 'sr_tail_record', 'SR_TAIL', 'sr_syscall', 'sr_break', 'sr_call_body')
 
 
@@ -103,16 +109,23 @@ def main(gen):
                 masks[m.group(1)] = registers(m.group(2))
                 if loop_free(m.group(2)) and YIELD_LINE.search(m.group(2)):
                     no_yield.add(m.group(1))
-    calls = pointers = tails = 0
+    calls = pointers = tails = loops = 0
     for p, t in texts.items():
         lines = t.count('\n')
         # the leaves' bodies: no capture (one statement for another on its line)
         def body(m):
-            if m.group(1) not in leaves:
-                return m.group(0)
-            text = m.group(0).replace(CAPTURE, '(void)_sr_return_target;')
-            if m.group(1) in no_yield:   # its first line: the entry yield
-                text = YIELD_LINE.sub('    /* a leaf without loops: no yield */', text, count=1)
+            nonlocal loops
+            text = m.group(0)
+            if m.group(1) in leaves:
+                text = text.replace(CAPTURE, '(void)_sr_return_target;')
+                if m.group(1) in no_yield:   # its first line: the entry yield
+                    text = YIELD_LINE.sub('    /* a leaf without loops: no yield */', text, count=1)
+            text, n = LOOP_YIELD.subn(r'SR_LOOP_YIELD(s, \1); goto ', text)
+            if n:   # the loops' countdown, on the first line
+                loops += n
+                text = HEADER.sub(r'\1 SR_LOOP_BATCH_DECL\n', text, count=1)
+                if 'SR_LOOP_BATCH_DECL' not in text:
+                    sys.exit(f'native_calls: {m.group(1)}: no header line for the loops\' countdown')
             return text
         t = FUNC.sub(body, t)
         # direct calls to a leaf
@@ -159,7 +172,7 @@ def main(gen):
     print(f'native_calls: {len(leaves)} of {functions} functions are leaves ({len(no_yield)} without loops, their entry yield '
           f'dropped; {full} touch any register); {calls} direct calls to them made plain, '
           f'{pointers} other uses of their addresses through a wrapper; {left} calls keep a record; {tails} static tail '
-          f'transfers made tail calls ({computed} computed ones left to the dispatcher)')
+          f'transfers made tail calls ({computed} computed ones left to the dispatcher); {loops} loop yields counted down in a local')
 
 
 if __name__ == '__main__':

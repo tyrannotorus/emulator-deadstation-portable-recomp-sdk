@@ -37,6 +37,7 @@ SLOW_SYNC = {"sr_aot_return_boundary_end": "sr_aot_return_boundary_end_sync", "S
 NO_SYNC = {"sr_vread", "sr_vwrite", "SR_AOT_RETURN_CAPTURE", "SR_CODE_POINTER", "sr_tail_record", "sr_begin", "sr_end",
            "sr_flow_fatal"}
 YIELD = "SR_YIELD"
+LOOP_YIELD = "SR_LOOP_YIELD"   # a loop's yield (tools/native_calls.py): the same sync, SR_LOOP_YIELD_SYNC
 # a static tail transfer: the dirty registers stored, then the body is left (SR_TAIL_CALL_SYNC)
 TAIL = "SR_TAIL_CALL"
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "__typeof__", "__builtin_expect"}
@@ -46,7 +47,7 @@ TOKEN = re.compile(r'\s+|/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\
                    r'\d+\.?\d*(?:[eE][+-]?\d+)?[uUlLfF]*|\.\d+(?:[eE][+-]?\d+)?[fF]?|'
                    r'[A-Za-z_]\w*|<<=|>>=|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|.', re.S)
 TRACE = re.compile(r'sr_begin\(s, 0x[0-9a-f]+u, 0x[0-9a-f]+u\); ?|sr_end\(s, [^;]*\); ?')
-FUNC = re.compile(r'^void ([fr]_[0-9a-f]+)\(CpuState \*s\) \{\n', re.M)
+FUNC = re.compile(r'^void ([fr]_[0-9a-f]+)\(CpuState \*s\) \{(?: SR_LOOP_BATCH_DECL)?\n', re.M)
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 SCALARS = {"hi": 64, "lo": 65, "fpcond": 66, "fcr31": 67}
 
@@ -175,7 +176,7 @@ def promote_body(body):
         name = t[k]
         if name in NO_SYNC:
             continue
-        if name == YIELD:
+        if name == YIELD or name == LOOP_YIELD:
             calls[k] = "yield"
         elif name == TAIL:
             calls[k] = "tail"
@@ -324,7 +325,7 @@ def promote_body(body):
         close = sig[match[k + 1]]
         wb = store(sites.get(k, 0))
         if kind == "yield":
-            out[sig[k]] = "SR_YIELD_SYNC"
+            out[sig[k]] = "SR_YIELD_SYNC" if t[k] == YIELD else "SR_LOOP_YIELD_SYNC"
             out[close] = f", {wb}, {reload})"
             STATS["yields"] += 1
         elif kind == "leaf":
