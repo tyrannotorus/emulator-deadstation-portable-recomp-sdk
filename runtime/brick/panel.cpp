@@ -518,6 +518,29 @@ void Panel::showLoop()
 			}
 			lastLight = light;
 		}
+		// (dev) DSP_BANDWATCH=1: a frame whose band of rows below (or above) the PSP's (Vert+'s 44 of 360 on a 768-row panel: rows
+		// 674-767, 0-93) is black while the PSP's row beside it is not, in the log with the time
+		static const bool bandWatch = getenv("DSP_BANDWATCH") != nullptr;
+		if (bandWatch && mapped != nullptr && mode.yres == 768)
+		{
+			const uint32_t pageRow = rowOf(frame.page);
+			auto rowLight = [&](uint32_t y) {
+				uint32_t sum = 0;
+				const uint8_t *r = mapped + (size_t)lineLength * (pageRow + y);
+				for (uint32_t x = 4; x < mode.xres; x += 8)
+					sum += (uint32_t)r[x * 4] + r[x * 4 + 1] + r[x * 4 + 2];
+				return sum;
+			};
+			const uint32_t below = rowLight(720), pspBottom = rowLight(668), above = rowLight(46), pspTop = rowLight(100);
+			const bool low = below < 256 && pspBottom > 4096, high = above < 256 && pspTop > 4096;
+			if (low || high)
+			{
+				timespec now {};
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				DS_LOG("panel: BANDWATCH a black band %s at %lld ms (rows: band %u, PSP %u)", low ? "below" : "above",
+						(long long)now.tv_sec * 1000 + now.tv_nsec / 1000000, low ? below : above, low ? pspBottom : pspTop);
+			}
+		}
 		drawCorners(frame.page);
 		if (modeAtFrame.exchange(false))
 			frameMode(frame.page);
