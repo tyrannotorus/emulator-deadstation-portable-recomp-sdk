@@ -292,6 +292,23 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			device->bindBufferMemory(*p.staging, *p.stagingMemory, 0);
 			p.mapped = (uint8_t *)device->mapMemory(*p.stagingMemory, 0, stagingSize);
 		}
+		if (const char *e = getenv("DSP_PRESENT_PRIVATE"); e != nullptr && !layered)
+		{
+			const bool linear = e[0] == '2';
+			devImage = device->createImageUnique(vk::ImageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, Panel::format(),
+					vk::Extent3D(extent.width, extent.height, 1), 1, 1, vk::SampleCountFlagBits::e1,
+					linear ? vk::ImageTiling::eLinear : vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eColorAttachment));
+			const vk::MemoryRequirements req = device->getImageMemoryRequirements(*devImage);
+			devMemory = device->allocateMemoryUnique(vk::MemoryAllocateInfo(req.size, memoryType(req.memoryTypeBits,
+					vk::MemoryPropertyFlagBits::eDeviceLocal)));
+			device->bindImageMemory(*devImage, *devMemory, 0);
+			devView = device->createImageViewUnique(vk::ImageViewCreateInfo(vk::ImageViewCreateFlags(), *devImage, vk::ImageViewType::e2D,
+					Panel::format(), vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
+			const vk::ImageView v = *devView;
+			devFramebuffer = device->createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *renderPass, v,
+					extent.width, extent.height, 1));
+			DS_LOG("video: (dev) the present into a %s image of its own, %llu bytes", linear ? "linear" : "optimal", (unsigned long long)req.size);
+		}
 		texturesMade = false;
 		makeTextures(lastFormat);
 		next = 0;
@@ -591,7 +608,8 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 			submit(&cmd, 1, *p.fence, (int)i);
 		return *p.fence;
 	}
-	cmd.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *p.framebuffer, vk::Rect2D({ 0, 0 }, extent), layered ? 2u : 0u, clears),
+	cmd.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, devFramebuffer && external != nullptr ? *devFramebuffer : *p.framebuffer,
+			vk::Rect2D({ 0, 0 }, extent), layered ? 2u : 0u, clears),
 			vk::SubpassContents::eInline);
 	const bool whole = picture.extent.width == 0 || picture.extent.height == 0;
 	const vk::Rect2D r = whole ? vk::Rect2D({ 0, 0 }, extent) : picture;

@@ -1,5 +1,5 @@
 diff --git a/src/rt/sched.c b/src/rt/sched.c
-index 4c239c6f..a6e16af0 100644
+index 4c239c6f..b221730e 100644
 --- a/src/rt/sched.c
 +++ b/src/rt/sched.c
 @@ -1891,6 +1891,31 @@ static int sched_dispatch_interrupt_guest(CpuState *cpu, uint32_t entry,
@@ -34,7 +34,54 @@ index 4c239c6f..a6e16af0 100644
  static int sched_env_switch(int *cached, const char *name);
  
  /* Diagnostic switches read on every delivered VBLANK, once per process like the per-call
-@@ -3534,7 +3559,7 @@ void sr_yield(CpuState *s) {
+@@ -3287,6 +3312,10 @@ static SDL_Mutex *s_preempt_timer_mutex;
+ static SDL_Condition *s_preempt_timer_cond;
+ static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
+ static uint64_t s_preempt_timer_published = UINT64_MAX;   /* the guest thread's last published value */
++/* When the timer thread looks at the deadline next by itself (host ns; under the mutex): the end of its condition wait, or
++ * UINT64_MAX for an open-ended one; 0 while it is awake or in a precise sleep, where a signal would wake nothing. A deadline
++ * published before that time is the only one that needs a wake (a futex call from the guest's thread). */
++static uint64_t s_preempt_timer_sleep_until;
+ 
+ /* The earliest wake deadline (guest us) of a waiting thread stronger than the running one. */
+ static uint64_t sched_preempt_timer_target_us(void) {
+@@ -3327,9 +3356,11 @@ static void sched_preempt_timer_arm(void) {
+     }
+     SDL_LockMutex(s_preempt_timer_mutex);
+     s_preempt_timer_at_ns = at_ns;
+-    /* A later deadline needs no wake: the timer thread finds it when its current
+-     * wait ends, and goes back to sleep without ending a slice. */
+-    if (earlier) SDL_SignalCondition(s_preempt_timer_cond);
++    /* A deadline the timer thread reaches anyway needs no wake: it finds this one when its
++     * current wait ends, and goes back to sleep without ending a slice. Only a deadline before
++     * that end wakes it (every slice republishes, so "earlier than the last published" was
++     * nearly every arm: a futex call on the guest's thread each time). */
++    if (earlier && at_ns < s_preempt_timer_sleep_until) SDL_SignalCondition(s_preempt_timer_cond);
+     SDL_UnlockMutex(s_preempt_timer_mutex);
+ }
+ 
+@@ -3339,7 +3370,9 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
+     for (;;) {
+         const uint64_t at = s_preempt_timer_at_ns;
+         if (at == UINT64_MAX) {
++            s_preempt_timer_sleep_until = UINT64_MAX;
+             SDL_WaitCondition(s_preempt_timer_cond, s_preempt_timer_mutex);
++            s_preempt_timer_sleep_until = 0u;
+             continue;
+         }
+         const uint64_t now = SDL_GetTicksNS();
+@@ -3352,8 +3385,10 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
+             /* A far deadline: a condition wait that an earlier one can cut short. Its
+              * millisecond timeout is coarse, so stop short and finish below. */
+             const uint64_t ms = (wait - 3000000u) / 1000000u;
++            s_preempt_timer_sleep_until = now + ms * 1000000u;
+             SDL_WaitConditionTimeout(s_preempt_timer_cond, s_preempt_timer_mutex,
+                                      ms > INT32_MAX ? INT32_MAX : (int32_t)ms);
++            s_preempt_timer_sleep_until = 0u;
+         } else {
+             /* A near deadline: a precise host sleep, in steps short enough that a still
+              * earlier deadline published meanwhile is seen within one step. */
+@@ -3534,7 +3569,7 @@ void sr_yield(CpuState *s) {
           * Important: wake==(uint64_t)-1 means "wait on object" (infinite), not a
           * finite timed wait -- must skip it or the initial wait check below would
           * set adv=(uint64_t)-1 and create an invalid deadline.
@@ -43,7 +90,7 @@ index 4c239c6f..a6e16af0 100644
          /* Not under the deterministic clock (#2037): there guest time passes with the work, one
           * slice per scheduler boundary, and a sleeper's deadline is reached by running, as on a
           * PSP. This jump charges the running thread a whole wait for every slice it runs (the
-@@ -3576,6 +3601,12 @@ void sr_yield(CpuState *s) {
+@@ -3576,6 +3611,12 @@ void sr_yield(CpuState *s) {
          if (++spun % 100000ull == 2001) {
              if (s_watchdog_spin_observations != UINT32_MAX)
                  s_watchdog_spin_observations++;

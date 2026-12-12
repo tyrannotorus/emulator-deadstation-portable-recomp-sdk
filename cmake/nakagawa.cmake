@@ -101,7 +101,7 @@ function(nakagawa_add_runtime target)
         # (runtime/brick/brickvk.cpp, video.cpp, panel.cpp: fb0's pages)
         list(APPEND _rt "${NK_DIR}/src/rt/gui.c" "${NK_SDK_DIR}/runtime/brick/gui_brick.c" "${NK_SDK_DIR}/runtime/brick/device.c"
                 "${NK_SDK_DIR}/runtime/brick/vk_fns.c" "${NK_SDK_DIR}/runtime/brick/sdl3_shim.c"
-                "${NK_SDK_DIR}/runtime/brick/audio_alsa.c" "${NK_SDK_DIR}/runtime/brick/prof.c" "${NK_SDK_DIR}/runtime/brick/ioctl_count.c" "${NK_SDK_DIR}/runtime/brick/host_link.c" "${NK_SDK_DIR}/runtime/brick/affinity.c" "${NK_SDK_DIR}/runtime/image_build.c"
+                "${NK_SDK_DIR}/runtime/brick/audio_alsa.c" "${NK_SDK_DIR}/runtime/brick/prof.c" "${NK_SDK_DIR}/runtime/brick/ioctl_count.c" "${NK_SDK_DIR}/runtime/brick/mmap_count.c" "${NK_SDK_DIR}/runtime/brick/host_link.c" "${NK_SDK_DIR}/runtime/brick/affinity.c" "${NK_SDK_DIR}/runtime/image_build.c"
                 ${NK_PSP_CRYPTO_SOURCES} "${NK_SDK_DIR}/runtime/ge_worker.c" "${NK_DIR}/src/rt/gpu_sdl3vk/ge_gpu.c" "${NK_DIR}/src/rt/gpu_sdl3vk/tex_scale.c"
                 "${NK_DIR}/src/rt/gpu_sdl3vk/ace_hud.c" "${NK_DIR}/third_party/xbrz/xbrz.c")
         set(_vk "${CMAKE_BINARY_DIR}/vulkan-headers")
@@ -145,7 +145,6 @@ function(nakagawa_add_runtime target)
             PRIVATE "${NK_DIR}/src" "${NK_DIR}/src/rt/atrac3p" "${NK_DIR}/src/rt/atrac3p/libavcodec" "${NK_DIR}/third_party"
                     "${_chdr_dir}/include")
     # line tables (no change to the code): the profiler's samples resolve to source lines (addr2line -i)
-    # each function in a section of its own: the link can place the hot ones together (NK_SYMBOL_ORDER)
     target_compile_options(${target} PRIVATE -O2 -w ${NK_COMMON_FLAGS} -gline-tables-only -ffunction-sections)
     target_compile_definitions(${target} PUBLIC _GNU_SOURCE SR_FLIGHT_RECORDER_LINKED PERF_AOT_INSTRUCTIONS=0 SR_H264_FFMPEG NK_ISO_CHD SR_GE_NATIVE SR_FPU_NATIVE
             SR_CPU_NATIVE SR_MEM_FIXED)
@@ -161,6 +160,10 @@ function(nakagawa_add_runtime target)
         target_link_libraries(${target} PUBLIC asound stdc++)
         # (dev) runtime/brick/ioctl_count.c: the driver's ioctl calls come to the executable's (DSP_IOCTLCOUNT=1)
         target_link_options(${target} INTERFACE -Wl,--export-dynamic-symbol=ioctl)
+        # (dev) runtime/brick/mmap_count.c: the driver's page-table changes come to the executable's (DSP_MMAPCOUNT=1)
+        target_link_options(${target} INTERFACE -Wl,--export-dynamic-symbol=mmap -Wl,--export-dynamic-symbol=mmap64
+                -Wl,--export-dynamic-symbol=munmap -Wl,--export-dynamic-symbol=mprotect -Wl,--export-dynamic-symbol=madvise
+                -Wl,--export-dynamic-symbol=mremap)
         target_link_options(${target} INTERFACE -Wl,--wrap=main -Wl,--wrap=gui_on -Wl,--wrap=gui_present -Wl,--wrap=gui_buttons -Wl,--wrap=gui_analog
                 -Wl,--wrap=gui_pad_present -Wl,--wrap=gui_quit_requested -Wl,--wrap=gui_stop_requested)
     endif()
@@ -180,11 +183,16 @@ function(nakagawa_add_game exe)
     # the translated chunks without a frame pointer: one more register for their guest registers in C locals (the runtime keeps
     # frame pointers: the profiler and __builtin_frame_address)
     target_compile_options(${exe} PRIVATE -O2 -w ${NK_COMMON_FLAGS} -fomit-frame-pointer -ffunction-sections)
-    target_link_libraries(${exe} PRIVATE ${ARG_RUNTIME})
-    # NK_SYMBOL_ORDER (a file of function names, hottest first, from a profile of the game on the Brick; kept out of the repos
-    # with the rest of a title's derived data): those functions linked together at the start of the code, so the game's hot code
-    # sits in a few MB instead of across the whole translation (the A53's instruction cache and TLBs)
-    if(NK_SYMBOL_ORDER)
-        target_link_options(${exe} PRIVATE -Wl,--symbol-ordering-file=${NK_SYMBOL_ORDER} -Wl,--no-warn-symbol-ordering)
+    # NK_SAMPLE_PROFILE (a sample profile of the game's play on the Brick, from its line tables: local/dev/sample-profile.py; kept
+    # out of the repos with the rest of a title's derived data): the translated chunks optimised for where their time goes
+    # (branch layout, inlining, register allocation; Soulcalibur's fights: the game thread 4% faster, 40% fewer late frames).
+    # NK_PROFILE_LINES: the line tables such a profile is read against (the code is the same as without).
+    if(NK_SAMPLE_PROFILE OR NK_PROFILE_LINES)
+        target_compile_options(${exe} PRIVATE -gline-tables-only -fdebug-info-for-profiling)
     endif()
+    if(NK_SAMPLE_PROFILE)
+        target_compile_options(${exe} PRIVATE -fprofile-sample-use=${NK_SAMPLE_PROFILE} -mllvm -sample-profile-use-profi=true)
+        set_property(SOURCE "${ARG_GEN}/game.c" ${_chunks} APPEND PROPERTY OBJECT_DEPENDS "${NK_SAMPLE_PROFILE}")
+    endif()
+    target_link_libraries(${exe} PRIVATE ${ARG_RUNTIME})
 endfunction()

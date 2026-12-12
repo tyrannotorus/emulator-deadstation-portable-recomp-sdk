@@ -423,8 +423,9 @@ static void frame_timing(uint64_t handoff_ns)
 		const uint64_t run1 = thread_cpu_ns();
 		const double wall = (double)(now - from) * 1e-6, run = (double)(run1 - run0) * 1e-6;
 		fprintf(stderr, "GAMETHREAD %.0f ms: running %.0f, asleep %.0f, GE waits %.0f, the rest %.0f (waiting for a core, or blocked "
-				"otherwise); asleep at%s\n", wall, run, (double)slept * 1e-6, (double)ge_waited * 1e-6,
-				wall - run - (double)slept * 1e-6 - (double)ge_waited * 1e-6, sites);
+				"otherwise); asleep at%s; guest returns past their caller so far %llu\n", wall, run, (double)slept * 1e-6,
+				(double)ge_waited * 1e-6, wall - run - (double)slept * 1e-6 - (double)ge_waited * 1e-6, sites,
+				(unsigned long long)sr_aot_return_unwind_count());
 		run0 = run1;
 		from = now;
 		n = late18 = late25 = late_ge = 0;

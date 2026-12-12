@@ -1,0 +1,38 @@
+diff --git a/tools/codegen.py b/tools/codegen.py
+index 5879580d..0a251619 100644
+--- a/tools/codegen.py
++++ b/tools/codegen.py
+@@ -1382,12 +1382,14 @@ def emit_decoded_jump_target(addr, options=None):
+ 
+ 
+ def emit_checked_body_call(symbol, call_pc):
+-    """Wrap a direct guest CALL with its explicit return-boundary check."""
++    """Wrap a direct guest CALL with its explicit return-boundary check. The boundary is a local
++    of the call's own block (recomp.h: the chain of live calls runs through the callers' frames);
++    the whole call stays on one line."""
+     resume_pc = (call_pc + 8) & 0xFFFFFFFF
+     return (
+-        f"if (sr_aot_return_boundary_begin(s, {G(resume_pc)}, {G(call_pc)}, 1u)) return; "
++        f"{{ SrAotReturnBoundary _nk_rb; if (sr_aot_return_boundary_begin(&_nk_rb, s, {G(resume_pc)}, {G(call_pc)}, 1u)) return; "
+         f"{emit_body_call(symbol)} "
+-        "if (sr_aot_return_boundary_end(s)) return;"
++        "if (sr_aot_return_boundary_end(&_nk_rb, s)) return; }"
+     )
+ 
+ 
+@@ -4531,13 +4533,13 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
+                         "#ifdef SR_VERIFY",
+                         "    sr_verify_suppress_direct = 1;",
+                         "#endif",
+-                        f"    {{ int _nk_b = sr_aot_return_boundary_begin(s, {G(_resume)}, {G(addr)}, 1u);",
++                        f"    {{ SrAotReturnBoundary _nk_rb; int _nk_b = sr_aot_return_boundary_begin(&_nk_rb, s, {G(_resume)}, {G(addr)}, 1u);",
+                         "#ifdef SR_VERIFY",
+                         "      sr_verify_suppress_direct = 0;",
+                         f"      if (!_nk_b) sr_verify_begin(s, {G(_alt)}, {G(addr)}, {G(_resume)});",
+                         "#endif",
+                         f"      if (_nk_b) return; {emit_body_call(ADDRESS_SPACE.symbol(_alt, resume_owners))} "
+-                        "if (sr_aot_return_boundary_end(s)) return; }",
++                        "if (sr_aot_return_boundary_end(&_nk_rb, s)) return; }",
+                     ]
+                 else:
+                     _lines.append("    " + emit_checked_dispatch_call(G(_alt), G(_resume)))

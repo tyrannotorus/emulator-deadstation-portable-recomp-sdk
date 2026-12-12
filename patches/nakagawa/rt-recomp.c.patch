@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.c b/src/rt/recomp.c
-index 6acf9bc7..f27d95cb 100644
+index 6acf9bc7..8464c880 100644
 --- a/src/rt/recomp.c
 +++ b/src/rt/recomp.c
 @@ -33,7 +33,9 @@
@@ -306,7 +306,7 @@ index 6acf9bc7..f27d95cb 100644
                      MEM_W32(hdr + 4u, 0u);
                      MEM_W32(prev_hdr + 4u, size);
                      MEM_W32(prev_hdr + size - 4u, size);
-@@ -1501,14 +1769,73 @@ static SrDispatchTable g_dtab;
+@@ -1501,14 +1769,88 @@ static SrDispatchTable g_dtab;
   * executes and the count drops below the expected total. */
  static uint32_t s_register_count = 0;
  
@@ -318,6 +318,11 @@ index 6acf9bc7..f27d95cb 100644
 +static uint32_t *s_direct;
 +static uint32_t s_direct_lo, s_direct_n;
 +static int s_direct_state;   /* 0 not built, 1 built, -1 not usable */
++/* The recent targets, by their low address bits: the body in the high half, the address in the low (1, never a target, when
++ * empty). A target the game reaches every frame stays in the L1 cache; its table entry (4 MB of table, one entry a guest word)
++ * is a cache and TLB miss under the GPU's memory traffic. sr_register empties the slot of an entry it changes. */
++#define SR_DIRECT_HIT_N 1024u
++static uint64_t s_direct_hit[SR_DIRECT_HIT_N];
 +static void direct_build(void) {
 +    s_direct_state = -1;
 +    const uint32_t lo = 0x08800000u, hi = sr_loaded_end();
@@ -342,6 +347,7 @@ index 6acf9bc7..f27d95cb 100644
 +        t[(a - lo) / 4u] = (uint32_t)fn;
 +        filled++;
 +    }
++    for (uint32_t i = 0; i < SR_DIRECT_HIT_N; i++) s_direct_hit[i] = 1u;
 +    s_direct = t;
 +    s_direct_lo = lo;
 +    s_direct_n = n;
@@ -349,10 +355,16 @@ index 6acf9bc7..f27d95cb 100644
 +    fprintf(stderr, "dispatch: direct table, %u bodies over 0x%08x..0x%08x\n", filled, lo, hi);
 +}
 +static inline RecompFn direct_fn(uint32_t addr) {
++    uint64_t *const hit = &s_direct_hit[(addr >> 2) & (SR_DIRECT_HIT_N - 1u)];
++    const uint64_t e = *hit;
++    if (__builtin_expect((uint32_t)e == addr, 1)) return (RecompFn)(uintptr_t)(e >> 32);
 +    const uint32_t i = (addr - s_direct_lo) >> 2;
 +    if (__builtin_expect(i < s_direct_n && (addr & 3u) == 0u, 1)) {
 +        const uint32_t v = s_direct[i];
-+        if (v) return (RecompFn)(uintptr_t)v;
++        if (v) {
++            *hit = (uint64_t)v << 32 | addr;
++            return (RecompFn)(uintptr_t)v;
++        }
 +    }
 +    return NULL;
 +}
@@ -363,7 +375,10 @@ index 6acf9bc7..f27d95cb 100644
      s_register_count++;
 +#ifdef SR_CPU_NATIVE
 +    if (s_direct_state == 1 && addr - s_direct_lo < s_direct_n * 4u && (addr & 3u) == 0u && (uintptr_t)fn <= 0xFFFFFFFFu)
++    {
 +        s_direct[(addr - s_direct_lo) / 4u] = (uint32_t)(uintptr_t)fn;
++        s_direct_hit[(addr >> 2) & (SR_DIRECT_HIT_N - 1u)] = 1u;
++    }
 +#endif
  }
  
@@ -380,22 +395,341 @@ index 6acf9bc7..f27d95cb 100644
      /* A bound runtime-placed module is the only authority for its image range
       * (src/rt/guest_interp.c): a static registration at the same address belongs
       * to some other image and must never run there. */
-@@ -2206,10 +2533,10 @@ static int dispatch_run_interp(
+@@ -2205,19 +2547,22 @@ static int dispatch_run_interp(
+     return (int)interp_result;
  }
  
- SrAotReturnBoundary *sr_aot_return_boundary_top;
+-SrAotReturnBoundary *sr_aot_return_boundary_top;
 -static SrAotReturnBoundary *sr_aot_return_boundaries;
 -static size_t sr_aot_return_boundary_depth;
 -static size_t sr_aot_return_boundary_capacity;
 -static size_t sr_aot_return_boundary_floor;
-+SrAotReturnBoundary *sr_aot_return_boundaries;   /* recomp.h's inline fast paths read these */
-+size_t sr_aot_return_boundary_depth;
-+size_t sr_aot_return_boundary_capacity;
-+size_t sr_aot_return_boundary_floor;
++SrAotReturnBoundary *sr_aot_return_boundary_top;     /* recomp.h's inline push and pop read these */
++SrAotReturnBoundary *sr_aot_return_boundary_floor;
++
++/* The live calls in the chain from `top` down to (not counting) `floor`: messages only. */
++static size_t sr_aot_return_boundary_count(const SrAotReturnBoundary *top, const SrAotReturnBoundary *floor) {
++    size_t n = 0u;
++    for (const SrAotReturnBoundary *b = top; b != NULL && b != floor; b = b->prev) n++;
++    return n;
++}
  
  void sr_aot_return_boundaries_reset(void) {
  #ifdef SR_VERIFY
-@@ -2672,6 +2999,19 @@ static int dispatch_try_with_boundary(
+     sr_verify_abandon("boundary-reset");
+ #endif
+-    sr_aot_return_boundary_depth = 0u;
+     sr_aot_return_boundary_top = NULL;
+-    sr_aot_return_boundary_floor = 0u;
++    sr_aot_return_boundary_floor = NULL;
+ }
+ 
+ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
+@@ -2225,29 +2570,15 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
+ #ifdef SR_VERIFY
+     sr_verify_note_preempt("stack-swap");
+ #endif
+-    SrAotReturnBoundaryStack active = {
+-        sr_aot_return_boundaries,
+-        sr_aot_return_boundary_depth,
+-        sr_aot_return_boundary_capacity,
+-        sr_aot_return_boundary_floor,
+-        sr_aot_return_boundary_top,
+-    };
+-    sr_aot_return_boundaries = other->boundaries;
+-    sr_aot_return_boundary_depth = other->depth;
+-    sr_aot_return_boundary_capacity = other->capacity;
+-    sr_aot_return_boundary_floor = other->floor;
++    SrAotReturnBoundaryStack active = { sr_aot_return_boundary_top, sr_aot_return_boundary_floor };
+     sr_aot_return_boundary_top = other->top;
++    sr_aot_return_boundary_floor = other->floor;
+     *other = active;
+ }
+ 
++/* The boundaries live in the fiber's own frames: a descriptor owns no storage. */
+ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
+     if (!stack) return;
+-    if (stack->boundaries && stack->boundaries == sr_aot_return_boundaries) {
+-        fprintf(stderr,
+-                "SEMANTIC_BOUNDARY: AOT_RETURN_STACK_LIFETIME: refused to free the active boundary stack\n");
+-        return;
+-    }
+-    free(stack->boundaries);
+     memset(stack, 0, sizeof(*stack));
+ }
+ 
+@@ -2256,104 +2587,48 @@ void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+ #ifdef SR_VERIFY
+     sr_verify_note_preempt("callback-or-interrupt");
+ #endif
+-    scope->depth = sr_aot_return_boundary_depth;
++    scope->top = sr_aot_return_boundary_top;
+     scope->previous_floor = sr_aot_return_boundary_floor;
+-    sr_aot_return_boundary_floor = sr_aot_return_boundary_depth;
++    sr_aot_return_boundary_floor = sr_aot_return_boundary_top;
+ }
+ 
+ int sr_aot_return_boundary_scope_end(CpuState *s,
+                                      const SrAotReturnBoundaryScope *scope,
+                                      const char *owner) {
+     if (!scope) return 0;
+-    const int corrupt = sr_aot_return_boundary_depth != scope->depth ||
+-                        sr_aot_return_boundary_floor != scope->depth;
++    const int corrupt = sr_aot_return_boundary_top != scope->top ||
++                        sr_aot_return_boundary_floor != scope->top;
+     if (corrupt) {
+         const uint32_t call_pc = s ? s->pc : 0u;
+         fprintf(stderr,
+                 "SEMANTIC_BOUNDARY: AOT_RETURN_SCOPE_CORRUPT: %s changed the interrupted "
+                 "return-boundary depth (expected %zu, got %zu)\n",
+                 owner && owner[0] ? owner : "guest callback/interrupt",
+-                scope->depth, sr_aot_return_boundary_depth);
++                sr_aot_return_boundary_count(scope->top, NULL),
++                sr_aot_return_boundary_count(sr_aot_return_boundary_top, NULL));
+         if (s) {
+             s->flow_kind = SR_FLOW_FATAL;
+             s->flow_target = call_pc;
+             sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
+         }
+     }
+-    if (scope->depth <= sr_aot_return_boundary_capacity) {
+-        sr_aot_return_boundary_depth = scope->depth;
+-        sr_aot_return_boundary_top = scope->depth
+-            ? &sr_aot_return_boundaries[scope->depth - 1u] : NULL;
+-        sr_aot_return_boundary_floor = scope->previous_floor;
+-    } else {
+-        sr_aot_return_boundary_depth = 0u;
+-        sr_aot_return_boundary_top = NULL;
+-        sr_aot_return_boundary_floor = 0u;
+-        if (s) {
+-            const uint32_t call_pc = s->pc;
+-            s->flow_kind = SR_FLOW_FATAL;
+-            s->flow_target = call_pc;
+-            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
+-        }
+-        return 1;
+-    }
++    sr_aot_return_boundary_top = scope->top;
++    sr_aot_return_boundary_floor = scope->previous_floor;
+     return corrupt;
+ }
+ 
+ static void sr_aot_return_boundary_discard_to_floor(void) {
+-    if (sr_aot_return_boundary_floor <= sr_aot_return_boundary_capacity) {
+-        sr_aot_return_boundary_depth = sr_aot_return_boundary_floor;
+-        sr_aot_return_boundary_top = sr_aot_return_boundary_depth
+-            ? &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] : NULL;
+-    } else {
+-        sr_aot_return_boundary_depth = 0u;
+-        sr_aot_return_boundary_top = NULL;
+-        sr_aot_return_boundary_floor = 0u;
+-    }
+-}
+-
+-static int sr_aot_return_boundary_grow(CpuState *s, uint32_t call_pc,
+-                                       uint32_t resume_pc) {
+-    size_t next_capacity = sr_aot_return_boundary_capacity
+-        ? sr_aot_return_boundary_capacity * 2u : 64u;
+-    if (next_capacity < sr_aot_return_boundary_capacity ||
+-        next_capacity > SIZE_MAX / sizeof *sr_aot_return_boundaries) {
+-        goto failed;
+-    }
+-    SrAotReturnBoundary *grown = realloc(
+-        sr_aot_return_boundaries, next_capacity * sizeof *sr_aot_return_boundaries);
+-    if (grown == NULL) goto failed;
+-
+-    sr_aot_return_boundaries = grown;
+-    sr_aot_return_boundary_capacity = next_capacity;
+-    sr_aot_return_boundary_top = sr_aot_return_boundary_depth
+-        ? &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] : NULL;
+-    return 0;
+-
+-failed:
+-    fprintf(stderr,
+-            "SEMANTIC_BOUNDARY: AOT_RETURN_TRACKING_UNAVAILABLE: cannot grow the "
+-            "linked-call boundary stack at 0x%08" PRIx32 "\n",
+-            call_pc);
+-    sr_aot_return_boundary_discard_to_floor();
+-    s->flow_kind = SR_FLOW_FATAL;
+-    s->flow_target = call_pc;
+-    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, resume_pc);
+-    return 1;
++    sr_aot_return_boundary_top = sr_aot_return_boundary_floor;
+ }
+ 
+-int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
++int sr_aot_return_boundary_begin(SrAotReturnBoundary *boundary, CpuState *s, uint32_t resume_pc,
+                                  uint32_t call_pc, uint32_t has_resume_pc) {
+-    if (sr_aot_return_boundary_depth == sr_aot_return_boundary_capacity &&
+-        sr_aot_return_boundary_grow(s, call_pc, resume_pc)) {
+-        return 1;
+-    }
+-    SrAotReturnBoundary *boundary =
+-        &sr_aot_return_boundaries[sr_aot_return_boundary_depth++];
++    (void)call_pc;
++    boundary->prev = sr_aot_return_boundary_top;
+     boundary->state = s;
+     boundary->resume_pc = resume_pc;
+     boundary->has_resume_pc = has_resume_pc != 0u;
+-    boundary->observed_target = 0u;
++    boundary->observed_target = UINT64_C(0x100000000) | resume_pc;
+     boundary->call_sp = s->r[29];
+     boundary->dispatch_owned = 0u;
+     boundary->unwinding = 0u;
+@@ -2375,7 +2650,7 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
+  * stay with sr_aot_return_boundary_end (#1034). */
+ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target) {
+     SrAotReturnBoundary *top = sr_aot_return_boundary_top;
+-    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||
++    if (top == sr_aot_return_boundary_floor || top == NULL ||
+         top->state != s || !top->has_resume_pc || top->resume_pc != target) {
+         return 0;
+     }
+@@ -2384,9 +2659,8 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target) {
+ }
+ 
+ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp) {
+-    for (size_t index = sr_aot_return_boundary_depth; index > sr_aot_return_boundary_floor;
+-         index--) {
+-        const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
++    for (const SrAotReturnBoundary *enclosing = sr_aot_return_boundary_top;
++         enclosing != NULL && enclosing != sr_aot_return_boundary_floor; enclosing = enclosing->prev) {
+         if (enclosing->state != s) return 0;
+         if (enclosing->has_resume_pc && enclosing->resume_pc == target &&
+             enclosing->call_sp <= sp) {
+@@ -2398,7 +2672,7 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
+ 
+ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc) {
+     SrAotReturnBoundary *top = sr_aot_return_boundary_top;
+-    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||
++    if (top == sr_aot_return_boundary_floor || top == NULL ||
+         top->state != s || !top->has_resume_pc ||
+         (resume_pc != NULL && top->resume_pc != *resume_pc)) {
+         return 0;
+@@ -2433,13 +2707,13 @@ static uint64_t s_aot_return_unwinds;
+ uint64_t sr_aot_return_unwind_count(void) { return s_aot_return_unwinds; }
+ 
+ static int sr_aot_return_boundary_unwind_to(CpuState *s, uint32_t target) {
+-    const size_t depth = sr_aot_return_boundary_depth;
+-    for (size_t index = depth; index > sr_aot_return_boundary_floor; index--) {
+-        SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
++    for (SrAotReturnBoundary *enclosing = sr_aot_return_boundary_top;
++         enclosing != NULL && enclosing != sr_aot_return_boundary_floor; enclosing = enclosing->prev) {
+         if (enclosing->state != s) return 0;
+         if (enclosing->has_resume_pc && enclosing->resume_pc == target) {
+-            for (size_t abandoned = index; abandoned < depth; abandoned++)
+-                sr_aot_return_boundaries[abandoned].unwinding = 1u;
++            for (SrAotReturnBoundary *abandoned = sr_aot_return_boundary_top; abandoned != enclosing;
++                 abandoned = abandoned->prev)
++                abandoned->unwinding = 1u;
+             enclosing->observed_target = UINT64_C(0x100000000) | target;
+             enclosing->unwinding = 2u;  /* the unwind ends here */
+             s_aot_return_unwinds++;
+@@ -2466,14 +2740,14 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
+                                                     uint32_t target) {
+     const uint32_t sp = s->r[29];
+     if (returned->call_sp > sp) return 0;
+-    const size_t depth = sr_aot_return_boundary_depth;
+-    for (size_t index = depth; index > sr_aot_return_boundary_floor; index--) {
+-        SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
++    for (SrAotReturnBoundary *enclosing = sr_aot_return_boundary_top;
++         enclosing != NULL && enclosing != sr_aot_return_boundary_floor; enclosing = enclosing->prev) {
+         if (enclosing->state != s) return 0;
+         if (enclosing->call_sp > sp) {
+             if (!enclosing->has_resume_pc) return 0;
+-            for (size_t abandoned = index; abandoned < depth; abandoned++)
+-                sr_aot_return_boundaries[abandoned].unwinding = 1u;
++            for (SrAotReturnBoundary *abandoned = sr_aot_return_boundary_top; abandoned != enclosing;
++                 abandoned = abandoned->prev)
++                abandoned->unwinding = 1u;
+             enclosing->observed_target = UINT64_C(0x100000000) | target;
+             enclosing->unwinding = 3u;  /* its callee runs again from the target */
+             enclosing->resume_sp = sp;
+@@ -2485,10 +2759,10 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
+     return 0;
+ }
+ 
+-int sr_aot_return_boundary_end(CpuState *s) {
+-    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor) {
++int sr_aot_return_boundary_end(SrAotReturnBoundary *boundary, CpuState *s) {
++    if (sr_aot_return_boundary_top == sr_aot_return_boundary_floor) {
+         const uint32_t call_pc = s->pc;
+-        if (sr_aot_return_boundary_floor != 0u) {
++        if (sr_aot_return_boundary_floor != NULL) {
+             fprintf(stderr,
+                     "SEMANTIC_BOUNDARY: AOT_RETURN_SCOPE_POP: guest callback/interrupt "
+                     "attempted to pop an interrupted return boundary\n");
+@@ -2504,10 +2778,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
+         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
+         return 1;
+     }
+-    SrAotReturnBoundary *boundary = sr_aot_return_boundary_top;
+-    if (boundary == NULL ||
+-        boundary != &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] ||
+-        boundary->state != s) {
++    if (sr_aot_return_boundary_top != boundary || boundary->state != s) {
+         const uint32_t call_pc = s->pc;
+         fprintf(stderr,
+                 "SEMANTIC_BOUNDARY: AOT_RETURN_TRACKING_CORRUPT: call at 0x%08" PRIx32
+@@ -2522,9 +2793,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
+ #ifdef SR_VERIFY
+     sr_verify_end(s, boundary);
+ #endif
+-    sr_aot_return_boundary_depth--;
+-    sr_aot_return_boundary_top = sr_aot_return_boundary_depth
+-        ? &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] : NULL;
++    sr_aot_return_boundary_top = boundary->prev;
+ 
+     /* A fatal mismatch found in a nested direct call must return through every
+      * generated caller without executing its guest continuation. */
+@@ -2545,8 +2814,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
+          * this call's resume PC. The interpreter floor runs it: a callable native body at the
+          * target would restore an entry $sp the frame never had; the native calls it makes
+          * run natively as usual. */
+-        /* `boundary` was popped: the continuation's own calls reuse (and may move) its slot,
+-         * so everything it needs is read now. */
++        /* `boundary` was popped: everything the continuation needs is read now. */
+         const uint32_t target = (uint32_t)boundary->observed_target;
+         const uint32_t resume_pc = boundary->resume_pc;
+         const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc };
+@@ -2607,23 +2875,21 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
+         ? !call_boundary->site_boundary
+         : !(drain == SR_DRAIN_SEGMENT && sr_aot_return_boundary_top != NULL &&
+             sr_aot_return_boundary_top->state == s);
++    SrAotReturnBoundary own;
+     if (owns_return_boundary) {
+         const uint32_t call_pc = call_boundary != NULL
+             ? call_boundary->resume_pc - 8u : s->pc;
+ #ifdef SR_VERIFY
+         sr_verify_suppress_direct = 1;   /* this boundary is reported below, with its target */
+ #endif
+-        const int begin_failed = sr_aot_return_boundary_begin(
+-            s,
++        (void)sr_aot_return_boundary_begin(
++            &own, s,
+             call_boundary != NULL ? call_boundary->resume_pc : 0u,
+             call_pc, call_boundary != NULL ? 1u : 0u);
+ #ifdef SR_VERIFY
+         sr_verify_suppress_direct = 0;
+ #endif
+-        if (begin_failed) {
+-            return;
+-        }
+-        sr_aot_return_boundary_top->dispatch_owned = 1u;
++        own.dispatch_owned = 1u;
+     }
+ #ifdef SR_VERIFY
+     /* A continuation is the rest of a call already under way, not a call to sample. */
+@@ -2645,7 +2911,7 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
+         if (drain == SR_DRAIN_CHAIN) sr_tail_drain(s);
+         else sr_tail_drain_segment(s);
+     }
+-    if (owns_return_boundary) (void)sr_aot_return_boundary_end(s);
++    if (owns_return_boundary) (void)sr_aot_return_boundary_end(&own, s);
+     sr_exec_leave(exec_previous);
+     if (sr_perf_enabled) sr_perf_aot_end();
+ }
+@@ -2672,6 +2938,19 @@ static int dispatch_try_with_boundary(
      const SrGuestInterpCallBoundary *call_boundary,
      int drain) {
      sr_tail_assert_empty("tail-transfer-live-at-dispatch");
@@ -415,7 +749,45 @@ index 6acf9bc7..f27d95cb 100644
      /* The per-instruction VFPU fallback below adds no host frame (codegen keeps executing
       * the owning native function), so the stack preflight runs only for transfers that can
       * enter another translated body. */
-@@ -2995,6 +3335,35 @@ volatile int sr_dispatch_unwind_requested;
+@@ -2945,6 +3224,37 @@ static int dispatch_try(CpuState *s, uint32_t target) {
+ }
+ 
+ void dispatch_tail_step(CpuState *s, uint32_t target) {
++#if defined(SR_CPU_NATIVE) && !defined(SR_VERIFY)
++    /* The common step: a body of the main image (the direct table), entered under a return boundary of this state, the
++     * perf build's hooks off. dispatch_try_with_boundary's direct path and dispatch_call_aot's, without their two frames
++     * (a step is a computed tail transfer: thousands a frame): the same check, stack window and yield, no boundary of its
++     * own (the caller's is on top), the body, its direct successors, its exception flow. */
++    if (s_direct_state == 1 && (target & SR_DISPATCH_VFPU_MASK) != SR_DISPATCH_VFPU_TAG && !sr_perf_enabled) {
++        RecompFn fn = direct_fn(target);
++        if (fn) {
++            sr_tail_assert_empty("tail-transfer-live-at-dispatch");
++            SR_HOST_STACK_CHECK_FRAME(target, (uintptr_t)__builtin_frame_address(0));
++            SR_YIELD(s, s->pc);
++            const SrAotReturnBoundary *top = sr_aot_return_boundary_top;
++            int r;
++            if (__builtin_expect(top != NULL && top->state == s, 1)) {
++                const int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
++                fn(s);
++                if (sr_tail_transfer.pending) sr_tail_drain_segment(s);
++                sr_exec_leave(exec_previous);
++                if (__builtin_expect(s->flow_kind == SR_FLOW_NONE, 1)) return;
++                r = dispatch_after_aot(s, NULL, SR_DRAIN_SEGMENT);
++            } else {
++                dispatch_call_aot(fn, s, target, NULL, SR_DRAIN_SEGMENT);
++                r = dispatch_after_aot(s, NULL, SR_DRAIN_SEGMENT);
++            }
++            if (r >= 0) return;
++            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, 0u, 0u);
++            fflush(stderr);
++            exit(1);
++        }
++    }
++#endif
+     if (dispatch_try_with_boundary(s, target, NULL, SR_DRAIN_SEGMENT) < 0) {
+         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, 0u, 0u);
+         fflush(stderr);
+@@ -2995,10 +3305,49 @@ volatile int sr_dispatch_unwind_requested;
   * frame to -- returns into this boundary, and a return elsewhere (a longjmp) unwinds the
   * frames between as it does natively (#1034, #1935). */
  int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
@@ -426,7 +798,12 @@ index 6acf9bc7..f27d95cb 100644
 +    if (s_direct_state == 1 && (target & SR_DISPATCH_VFPU_MASK) != SR_DISPATCH_VFPU_TAG) {
 +        RecompFn fn = direct_fn(target);
 +        if (fn) {
-+            if (sr_aot_return_boundary_begin(s, resume_pc, resume_pc - 8u, 1u)) return 1;
++            SrAotReturnBoundary rb;
++#ifdef SR_VERIFY
++            if (sr_aot_return_boundary_begin(&rb, s, resume_pc, resume_pc - 8u, 1u)) return 1;
++#else
++            if (sr_aot_return_boundary_begin_fast(&rb, s, resume_pc, resume_pc - 8u, 1u)) return 1;
++#endif
 +            SR_HOST_STACK_CHECK_FRAME(target, (uintptr_t)__builtin_frame_address(0));
 +            const uint32_t entry_sp = s->r[29];
 +            fn(s);
@@ -436,7 +813,7 @@ index 6acf9bc7..f27d95cb 100644
 +                    .resume_pc = resume_pc, .entry_sp = entry_sp, .owes_entry_sp = 1u, .site_boundary = 1u };
 +                if (dispatch_after_aot(s, &boundary, SR_DRAIN_CHAIN) < 0) {
 +                    if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
-+                        (void)sr_aot_return_boundary_end(s);
++                        (void)sr_aot_return_boundary_end(&rb, s);
 +                        return 1;
 +                    }
 +                    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
@@ -444,10 +821,46 @@ index 6acf9bc7..f27d95cb 100644
 +                    exit(1);
 +                }
 +            }
-+            return sr_aot_return_boundary_end(s);
++#ifdef SR_VERIFY
++            return sr_aot_return_boundary_end(&rb, s);
++#else
++            return sr_aot_return_boundary_end_fast(&rb, s);
++#endif
 +        }
 +    }
 +#endif
  #ifdef SR_VERIFY
      sr_verify_suppress_direct = 1;   /* sampled with its target where the callee is native */
  #endif
+-    const int refused = sr_aot_return_boundary_begin(s, resume_pc, resume_pc - 8u, 1u);
++    SrAotReturnBoundary rb;
++    const int refused = sr_aot_return_boundary_begin(&rb, s, resume_pc, resume_pc - 8u, 1u);
+ #ifdef SR_VERIFY
+     sr_verify_suppress_direct = 0;
+ #endif
+@@ -3006,14 +3355,14 @@ int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
+     if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
+         if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
+             /* The COSIM guest lane refused an import: unwind as a direct call does. */
+-            (void)sr_aot_return_boundary_end(s);
++            (void)sr_aot_return_boundary_end(&rb, s);
+             return 1;
+         }
+         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
+         fflush(stderr);
+         exit(1);
+     }
+-    return sr_aot_return_boundary_end(s);
++    return sr_aot_return_boundary_end(&rb, s);
+ }
+ 
+ /* An interpreted linked call hands its live frame to a native body (the interpreter's AOT
+@@ -3035,7 +3384,7 @@ int dispatch_call_continue(CpuState *s, uint32_t target, const SrGuestInterpCall
+     }
+     if (!call->site_boundary) return 0;
+     const SrAotReturnBoundary *site = sr_aot_return_boundary_top;
+-    if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || site == NULL ||
++    if (site == sr_aot_return_boundary_floor || site == NULL ||
+         site->state != s || !site->has_resume_pc || site->resume_pc != call->resume_pc) {
+         return 0;
+     }

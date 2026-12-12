@@ -10,7 +10,9 @@ compiler keeps them in host registers) and keeps CpuState in step only where som
     syscall, the call boundary, a tail drain, the VFPU interpreter): the locals written since the last such point (a may-dirty
     dataflow over the function's statements, labels iterated to a fixpoint) are stored; after it, all are loaded again;
   - at a return and at the function's end: the dirty locals are stored;
-  - at a timeslice yield: both, only on its slow path (SR_YIELD_SYNC in recomp.h).
+  - at a timeslice yield, a linked call's return-boundary end and a tail drain: both, only on their slow paths (SR_YIELD_SYNC,
+    sr_aot_return_boundary_end_sync, SR_TAIL_DRAIN_SYNC in recomp.h): their plain case touches no register;
+  - before a linked call's return-boundary begin: the store only (it reads $sp and changes no register).
 
 A function that hands `s` to anything this pass doesn't know, or yields from inside a `for`, is left as it was (and counted). The
 instruction trace hooks (sr_begin/sr_end, compiled out in a release build) are removed.
@@ -21,11 +23,15 @@ import re
 import sys
 
 # calls that hand `s` over and need the registers in CpuState: (name or prefix, returns a value)
-SYNC_VALUE = {"dispatch_call_checked", "sr_aot_return_boundary_begin", "sr_aot_return_boundary_end", "sr_vfpu_interp",
-              "sr_syscall"}
-SYNC_VOID = {"SR_TAIL_DRAIN", "sr_break"}
+SYNC_VALUE = {"dispatch_call_checked", "sr_vfpu_interp", "sr_syscall"}
+SYNC_VOID = {"sr_break"}
+# calls that read the registers but change none: the dirty ones stored before, nothing loaded after
+SYNC_STORE = {"sr_aot_return_boundary_begin"}
+# calls whose plain case touches no register: the store and the load on their slow path only (the macro each becomes)
+SLOW_SYNC = {"sr_aot_return_boundary_end": "sr_aot_return_boundary_end_sync", "SR_TAIL_DRAIN": "SR_TAIL_DRAIN_SYNC"}
 # calls that take `s` but never touch the promoted state (VFPU operands, the return capture, fatal reports)
-NO_SYNC = {"sr_vread", "sr_vwrite", "SR_AOT_RETURN_CAPTURE", "SR_CODE_POINTER", "sr_tail_record", "sr_begin", "sr_end"}
+NO_SYNC = {"sr_vread", "sr_vwrite", "SR_AOT_RETURN_CAPTURE", "SR_CODE_POINTER", "sr_tail_record", "sr_begin", "sr_end",
+           "sr_flow_fatal"}
 YIELD = "SR_YIELD"
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "__typeof__", "__builtin_expect"}
 
@@ -150,6 +156,10 @@ def promote_body(body):
             continue
         if name == YIELD:
             calls[k] = "yield"
+        elif name in SLOW_SYNC:
+            calls[k] = "slow"
+        elif name in SYNC_STORE:
+            calls[k] = "store"
         elif name in SYNC_VALUE:
             calls[k] = "value"
         elif name in SYNC_VOID or re.fullmatch(r"[fr]_[0-9a-f]+", name):
@@ -190,7 +200,7 @@ def promote_body(body):
                 close = match[k + 1]
                 d = expr(k + 2, close, d)
                 sites[k] = d or 0
-                if calls[k] != "yield" and not conditional and d is not None:
+                if calls[k] not in ("yield", "slow") and not conditional and d is not None:
                     d = 0
                 k = close + 1
                 continue
@@ -285,6 +295,14 @@ def promote_body(body):
             out[sig[k]] = "SR_YIELD_SYNC"
             out[close] = f", {wb}, {reload})"
             STATS["yields"] += 1
+        elif kind == "slow":
+            out[sig[k]] = SLOW_SYNC[t[k]]
+            out[close] = f", {wb}, {reload})"
+            STATS["syncs"] += 1
+        elif kind == "store":
+            out[sig[k]] = "({ " + wb + "__auto_type _sr_v = " + out[sig[k]]
+            out[close] = "); _sr_v; })"
+            STATS["syncs"] += 1
         elif kind == "value":
             out[sig[k]] = "({ " + wb + "__auto_type _sr_v = " + out[sig[k]]
             out[close] = ")" + "; " + reload + "_sr_v; })"

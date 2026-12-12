@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.h b/src/rt/recomp.h
-index 5ec189af..6c74328f 100644
+index 5ec189af..a91bbfe3 100644
 --- a/src/rt/recomp.h
 +++ b/src/rt/recomp.h
 @@ -269,6 +269,27 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
@@ -187,7 +187,51 @@ index 5ec189af..6c74328f 100644
  static inline void sr_w8 (uint32_t a, uint8_t v) { sr_w8_pc(a, v, 0); }
  static inline void sr_w16(uint32_t a, uint16_t v) { sr_w16_pc(a, v, 0); }
  static inline void sr_w32(uint32_t a, uint32_t v) { sr_w32_pc(a, v, 0); }
-@@ -1125,6 +1217,27 @@ int sr_guest_format_host(CpuState *s, uint32_t fmt, uint32_t first_reg,
+@@ -1097,11 +1189,39 @@ void     sr_swl(uint32_t addr, uint32_t rtv);
+ void     sr_swr(uint32_t addr, uint32_t rtv);
+ void     sr_swl_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
+ void     sr_swr_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
++#ifndef SR_RECOMP_C
++/* inline everywhere but their own definitions (recomp.c): one aligned load (and store), the merge in registers */
++static inline uint32_t sr_lwl_inline(uint32_t rtv, uint32_t addr) {
++    const uint32_t shift = (addr & 3u) * 8u;
++    const uint32_t mem = sr_r32(addr & ~3u);
++    return (rtv & (0x00ffffffu >> shift)) | (mem << (24u - shift));
++}
++static inline uint32_t sr_lwr_inline(uint32_t rtv, uint32_t addr) {
++    const uint32_t shift = (addr & 3u) * 8u;
++    const uint32_t mem = sr_r32(addr & ~3u);
++    return (rtv & (0xffffff00u << (24u - shift))) | (mem >> shift);
++}
++static inline void sr_swl_pc_inline(uint32_t addr, uint32_t rtv, uint32_t pc) {
++    const uint32_t shift = (addr & 3u) * 8u;
++    const uint32_t mem = sr_r32(addr & ~3u);
++    sr_w32_pc(addr & ~3u, (rtv >> (24u - shift)) | (mem & (0xffffff00u << shift)), pc);
++}
++static inline void sr_swr_pc_inline(uint32_t addr, uint32_t rtv, uint32_t pc) {
++    const uint32_t shift = (addr & 3u) * 8u;
++    const uint32_t mem = sr_r32(addr & ~3u);
++    sr_w32_pc(addr & ~3u, (rtv << shift) | (mem & (0x00ffffffu >> (24u - shift))), pc);
++}
+ #ifdef SR_NULL_PAGE_GUARD
+-#define sr_lwl(rtv, a) sr_lwl((rtv), SR_DATA_ADDRESS(a))
+-#define sr_lwr(rtv, a) sr_lwr((rtv), SR_DATA_ADDRESS(a))
+-#define sr_swl_pc(a, rtv, pc) sr_swl_pc(SR_DATA_ADDRESS(a), (rtv), (pc))
+-#define sr_swr_pc(a, rtv, pc) sr_swr_pc(SR_DATA_ADDRESS(a), (rtv), (pc))
++#define SR_UNALIGNED_ADDRESS(a) SR_DATA_ADDRESS(a)
++#else
++#define SR_UNALIGNED_ADDRESS(a) (a)
++#endif
++#define sr_lwl(rtv, a) sr_lwl_inline((rtv), SR_UNALIGNED_ADDRESS(a))
++#define sr_lwr(rtv, a) sr_lwr_inline((rtv), SR_UNALIGNED_ADDRESS(a))
++#define sr_swl_pc(a, rtv, pc) sr_swl_pc_inline(SR_UNALIGNED_ADDRESS(a), (rtv), (pc))
++#define sr_swr_pc(a, rtv, pc) sr_swr_pc_inline(SR_UNALIGNED_ADDRESS(a), (rtv), (pc))
++#define sr_swl(a, rtv) sr_swl_pc_inline(SR_UNALIGNED_ADDRESS(a), (rtv), 0u)
++#define sr_swr(a, rtv) sr_swr_pc_inline(SR_UNALIGNED_ADDRESS(a), (rtv), 0u)
+ #endif
+ void     sr_break(CpuState *s, uint32_t code, uint32_t pc);
+ void     sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc);
+@@ -1125,6 +1245,27 @@ int sr_guest_format_host(CpuState *s, uint32_t fmt, uint32_t first_reg,
   * (saturate) and write mask, then stores. The prefix value comes from s->vfpuCtrl. */
  void sr_vread(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix);
  void sr_vwrite(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefix);
@@ -215,7 +259,7 @@ index 5ec189af..6c74328f 100644
  
  /* VFPU lane arithmetic with the NaN result fixed by rule (issue #326). C leaves the NaN
   * that a NaN-producing operation returns to the host: x86-64 SSE keeps the first NaN
-@@ -1156,10 +1269,18 @@ static inline float sr_vf_nan(float a, float b) {
+@@ -1156,10 +1297,18 @@ static inline float sr_vf_nan(float a, float b) {
      memcpy(&r, &u, 4);
      return r;
  }
@@ -234,7 +278,7 @@ index 5ec189af..6c74328f 100644
  
  /* VFPU transcendentals, exact ports of PPSSPP's table-based kernels (the PSP hardware does
   * not compute these with IEEE math). The lookup tables are loaded once from assets/vfpu/
-@@ -1173,6 +1294,29 @@ float sr_vfpu_log2(float x);
+@@ -1173,6 +1322,29 @@ float sr_vfpu_log2(float x);
  float sr_vfpu_sin(float x);
  float sr_vfpu_cos(float x);
  float sr_vfpu_exp2(float x);
@@ -264,24 +308,83 @@ index 5ec189af..6c74328f 100644
  
  /* Single-instruction VFPU interpreter (src/rt/vfpu_interp.c). Returns SR_VFPU_COMPUTE for a
   * value-producing op (compare v[]/f[] to the reference trace), SR_VFPU_STATE for a prefix,
-@@ -1677,6 +1821,45 @@ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
- int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
+@@ -1623,12 +1795,18 @@ void     dispatch_from_host(CpuState *s, uint32_t entry);
+ /* AOT `jr $ra` returns are structural host returns, so a linked call needs a
+  * small host-side boundary to compare the guest target latched at `jr` with the
+  * caller's explicit resume PC. This state is separate from CpuState: it is not
+- * guest architecture and does not change the generated CpuState ABI. */
++ * guest architecture and does not change the generated CpuState ABI.
++ *
++ * A boundary lives in the native frame of the call it brackets (a local of the generated caller, or of the runtime's
++ * dispatcher), linked to the enclosing live call's: the innermost is sr_aot_return_boundary_top. Its frame outlives it, so
++ * the chain needs no storage of its own, and a push and a pop are a few stores and loads in the caller's own frame. */
+ typedef struct SrAotReturnBoundary {
++    struct SrAotReturnBoundary *prev;   /* the enclosing live call's boundary (NULL: none) */
+     CpuState *state;
+     uint32_t resume_pc;
+     uint32_t has_resume_pc;
+-    uint64_t observed_target;  /* bit 32 marks a captured target, including target 0 */
++    uint64_t observed_target;  /* bit 32 marks a captured target, including target 0; a push stores the resume PC
++                                * as captured (no capture is a return where the call resumes), so one compare checks a pop */
+     uint32_t call_sp;          /* guest $sp at the call, after its delay slot: the callee's entry $sp */
+     uint32_t dispatch_owned;   /* begun by dispatch_call_aot, whose caller ignores the end result */
+     uint32_t unwinding;        /* abandoned by a guest return to an enclosing linked call */
+@@ -1636,23 +1814,19 @@ typedef struct SrAotReturnBoundary {
+                                 * after the abandoned bodies' host returns */
+ } SrAotReturnBoundary;
+ 
+-/* The active AOT return stack follows the running guest fiber. Each TCB owns
+- * one descriptor; sched_run swaps it with the active descriptor around every
+- * guest-fiber switch. Storage grows only when a new high-water depth is reached,
+- * never once per generated call. */
++/* The active AOT return chain follows the running guest fiber (whose host stack holds its boundaries). Each TCB owns
++ * one descriptor; sched_run swaps it with the active descriptor around every guest-fiber switch. */
+ typedef struct {
+-    SrAotReturnBoundary *boundaries;
+-    size_t depth;
+-    size_t capacity;
+-    size_t floor;
+     SrAotReturnBoundary *top;
++    SrAotReturnBoundary *floor;
+ } SrAotReturnBoundaryStack;
+ 
+ /* A same-fiber callback or interrupt may run while caller frames are suspended.
+- * Its floor prevents the nested return path from popping those frames. */
++ * Its floor (the innermost boundary it interrupted) prevents the nested return path from
++ * popping those frames. */
+ typedef struct {
+-    size_t depth;
+-    size_t previous_floor;
++    SrAotReturnBoundary *top;
++    SrAotReturnBoundary *previous_floor;
+ } SrAotReturnBoundaryScope;
+ 
+ #ifdef SR_VERIFY
+@@ -1674,9 +1848,65 @@ void sr_verify_report_now(void);
+ #endif
+ 
+ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
+-int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
++extern SrAotReturnBoundary *sr_aot_return_boundary_floor;
++/* The boundary of a linked call: begin before the call (`b` the caller's own, live until the end), end after it. End
++ * returns 1 when the caller must return without running its continuation (a guest return elsewhere, an unwind, a fatal
++ * flow). */
++int sr_aot_return_boundary_begin(SrAotReturnBoundary *b, CpuState *s, uint32_t resume_pc,
                                   uint32_t call_pc, uint32_t has_resume_pc);
- int sr_aot_return_boundary_end(CpuState *s);
-+#if !defined(SR_VERIFY) && !defined(SR_RECOMP_C)
-+/* the boundary around every linked call, its plain case inline: a push while the stack has
-+ * room, a pop when the call returned where it should, nothing unwinding; every other case is the runtime's own (recomp.c), which
-+ * checks it all again. */
-+extern SrAotReturnBoundary *sr_aot_return_boundaries;
-+extern size_t sr_aot_return_boundary_depth, sr_aot_return_boundary_capacity, sr_aot_return_boundary_floor;
-+static inline int sr_aot_return_boundary_begin_fast(CpuState *s, uint32_t resume_pc, uint32_t call_pc, uint32_t has_resume_pc) {
-+    if (__builtin_expect(sr_aot_return_boundary_depth == sr_aot_return_boundary_capacity, 0))
-+        return sr_aot_return_boundary_begin(s, resume_pc, call_pc, has_resume_pc);
-+    SrAotReturnBoundary *b = &sr_aot_return_boundaries[sr_aot_return_boundary_depth++];
+-int sr_aot_return_boundary_end(CpuState *s);
++int sr_aot_return_boundary_end(SrAotReturnBoundary *b, CpuState *s);
++#if !defined(SR_VERIFY)
++/* Their plain case inline: the push, and the pop of a call that returned where it resumes with nothing unwinding; every
++ * other case is the runtime's own (recomp.c), which checks it all again. Generated code reaches them by the plain names
++ * (below); the runtime's checked call by these. */
++static inline int sr_aot_return_boundary_begin_fast(SrAotReturnBoundary *b, CpuState *s, uint32_t resume_pc,
++                                                    uint32_t call_pc, uint32_t has_resume_pc) {
++    (void)call_pc;
++    b->prev = sr_aot_return_boundary_top;
 +    b->state = s;
 +    b->resume_pc = resume_pc;
 +    b->has_resume_pc = has_resume_pc != 0u;
-+    b->observed_target = 0u;
++    b->observed_target = UINT64_C(0x100000000) | resume_pc;
 +    b->call_sp = s->r[29];
 +    b->dispatch_owned = 0u;
 +    b->unwinding = 0u;
@@ -289,28 +392,79 @@ index 5ec189af..6c74328f 100644
 +    sr_aot_return_boundary_top = b;
 +    return 0;
 +}
-+static inline int sr_aot_return_boundary_end_fast(CpuState *s) {
-+    if (__builtin_expect(sr_aot_return_boundary_depth > sr_aot_return_boundary_floor, 1)) {
-+        SrAotReturnBoundary *b = sr_aot_return_boundary_top;
-+        if (__builtin_expect(b == &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] && b->state == s &&
-+                             b->unwinding == 0u && s->flow_kind != SR_FLOW_FATAL &&
-+                             (!b->has_resume_pc || s->flow_kind != SR_FLOW_NONE || b->observed_target == 0u ||
-+                              (uint32_t)b->observed_target == b->resume_pc), 1)) {
-+            sr_aot_return_boundary_depth--;
-+            sr_aot_return_boundary_top = sr_aot_return_boundary_depth
-+                ? &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] : NULL;
-+            return 0;
-+        }
++static inline int sr_aot_return_boundary_end_fast(SrAotReturnBoundary *b, CpuState *s) {
++    if (__builtin_expect(sr_aot_return_boundary_top == b && (uint32_t)b->observed_target == b->resume_pc &&
++                         b->unwinding == 0u && s->flow_kind != SR_FLOW_FATAL, 1)) {
++        sr_aot_return_boundary_top = b->prev;
++        return 0;
 +    }
-+    return sr_aot_return_boundary_end(s);
++    return sr_aot_return_boundary_end(b, s);
 +}
++/* The end for a function whose registers are C locals (tools/promote_registers.py): WB stores the dirty ones and RL loads them
++ * all, only around the runtime's end (an unwind or a continuation can change any of them); the plain pop changes none. */
++#define sr_aot_return_boundary_end_sync(b, s, WB, RL) ({ \
++    SrAotReturnBoundary *const _sr_rb = (b); \
++    int _sr_end = 0; \
++    if (__builtin_expect(sr_aot_return_boundary_top == _sr_rb && (uint32_t)_sr_rb->observed_target == _sr_rb->resume_pc && \
++                         _sr_rb->unwinding == 0u && (s)->flow_kind != SR_FLOW_FATAL, 1)) { \
++        sr_aot_return_boundary_top = _sr_rb->prev; \
++    } else { \
++        WB \
++        _sr_end = (sr_aot_return_boundary_end)(_sr_rb, (s)); \
++        RL \
++    } \
++    _sr_end; })
++#ifndef SR_RECOMP_C
 +#define sr_aot_return_boundary_begin(...) sr_aot_return_boundary_begin_fast(__VA_ARGS__)
 +#define sr_aot_return_boundary_end(...) sr_aot_return_boundary_end_fast(__VA_ARGS__)
++#endif
++#else
++#define sr_aot_return_boundary_end_sync(b, s, WB, RL) ({ \
++    WB \
++    const int _sr_end = sr_aot_return_boundary_end((b), (s)); \
++    RL \
++    _sr_end; })
 +#endif
  /* How many guest returns past their caller the runtime has unwound (#1034). */
  uint64_t sr_aot_return_unwind_count(void);
  void sr_aot_return_boundaries_reset(void);
-@@ -2255,6 +2438,33 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -1703,6 +1933,11 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
+  * when there is no such call. */
+ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc);
+ 
++/* After a direct call to a leaf (tools/leaf_calls.py: no record, no capture): the fatal flow its record's end would have seen */
++static inline int sr_flow_fatal(const CpuState *s) {
++    return __builtin_expect(s->flow_kind == SR_FLOW_FATAL, 0);
++}
++
+ /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path
+  * inline: one target store per return, with the linked-call comparison at the
+  * boundary after the native body returns. A return address of 0 is a null code pointer
+@@ -1769,12 +2004,21 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
+ #define SR_TAIL_DRAIN(s) do { \
+     if (__builtin_expect(sr_tail_transfer.pending != 0u, 0)) sr_tail_drain(s); \
+ } while (0)
++/* The same for a function whose registers are C locals (tools/promote_registers.py): WB and RL only around a drain */
++#define SR_TAIL_DRAIN_SYNC(s, WB, RL) do { \
++    if (__builtin_expect(sr_tail_transfer.pending != 0u, 0)) { \
++        WB \
++        sr_tail_drain(s); \
++        RL \
++    } \
++} while (0)
+ /* Invoke a native body and complete its tail chain (runtime direct calls). */
+ static inline void sr_call_body(RecompFn fn, CpuState *s) {
+-    if (sr_aot_return_boundary_begin(s, 0u, s->pc, 0u)) return;
++    SrAotReturnBoundary rb;
++    if (sr_aot_return_boundary_begin(&rb, s, 0u, s->pc, 0u)) return;
+     fn(s);
+     if (sr_tail_transfer.pending) sr_tail_drain(s);
+-    if (sr_aot_return_boundary_end(s)) return;
++    if (sr_aot_return_boundary_end(&rb, s)) return;
+ }
+ /* A recorded transfer must never survive to a yield, syscall or new dispatch. */
+ static inline void sr_tail_assert_empty(const char *where) {
+@@ -2255,6 +2499,33 @@ uint64_t sr_profile_test_lookup_drops(void);
  #define SR_VERIFY_NOTE_YIELD() ((void)0)
  #endif
  
@@ -344,7 +498,7 @@ index 5ec189af..6c74328f 100644
  #define SR_YIELD(s, target_pc) do { \
      if (__builtin_expect(g_prof_enabled, 0)) { \
          sr_profile_block(target_pc); \
-@@ -2267,6 +2477,7 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2267,6 +2538,7 @@ uint64_t sr_profile_test_lookup_drops(void);
          } \
      } \
  } while (0)

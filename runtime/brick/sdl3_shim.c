@@ -58,8 +58,11 @@ int brick_game_sleeps(char *out, size_t n, uint64_t *total_ns)
 	}
 	return o;
 }
-#define SLEEP_FROM() const uint64_t sleep_t0 = t_game ? nowNs() : 0; const uintptr_t sleep_site = (uintptr_t)__builtin_return_address(0)
-#define SLEEP_TO() do { if (t_game) sleep_note(sleep_site, sleep_t0); } while (0)
+/* (dev, prof.c with DSP_PROF_HZ) the game's thread is in one of these waits: its samples there are marked asleep */
+volatile int brick_game_asleep;
+#define SLEEP_FROM() const uint64_t sleep_t0 = t_game ? nowNs() : 0; const uintptr_t sleep_site = (uintptr_t)__builtin_return_address(0); \
+	if (t_game) brick_game_asleep = 1
+#define SLEEP_TO() do { if (t_game) { brick_game_asleep = 0; sleep_note(sleep_site, sleep_t0); } } while (0)
 
 void SDL_DelayNS(Uint64 ns)
 {

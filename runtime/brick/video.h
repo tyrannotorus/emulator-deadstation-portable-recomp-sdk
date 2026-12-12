@@ -148,6 +148,12 @@ private:
 	};
 	// the GPU's time for each page's commands: begin, after the layer's own passes, end (DEADSTATION_PERF)
 	vk::UniqueQueryPool timestamps;
+	// (dev) DSP_PRESENT_PRIVATE=1|2: the present drawn into an image of its own (1 optimal tiling, 2 linear), not the page: what writing
+	// fb0 costs the game's thread (the panel shows stale pages)
+	vk::UniqueImage devImage;
+	vk::UniqueDeviceMemory devMemory;
+	vk::UniqueImageView devView;
+	vk::UniqueFramebuffer devFramebuffer;
 	// timestamps written for one page in TimedEvery: the PowerVR driver keeps kernel memory for every timestamp written
 	// until the process ends (about 2 MB a second when every page and pass is timed)
 	static constexpr unsigned TimedEvery = 8;
