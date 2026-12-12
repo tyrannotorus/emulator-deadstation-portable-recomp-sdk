@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..ac0cad7f 100644
+index a8181551..ee5e069e 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
 @@ -17,19 +17,24 @@
@@ -40,7 +40,7 @@ index a8181551..ac0cad7f 100644
                         z = stencil test (32768: the constant stencil), w = stencil ops |
                         alpha write mask<<24 */
      vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
-@@ -136,23 +141,46 @@ int quant_alpha(int a, int fbfmt) {
+@@ -136,23 +141,128 @@ int quant_alpha(int a, int fbfmt) {
      return a;
  }
  
@@ -58,30 +58,112 @@ index a8181551..ac0cad7f 100644
 + * no draw of it is punch-through (a tile GPU's costliest kind; ge_gpu.c builds it with k_can_discard false). The same
 + * bytes are stored: the colour, alpha and stencil the pixel had. */
 +layout(constant_id = 4) const bool k_keep_dst = false;
++/* psp_tnl.vert's k_uvnorm (the same flags): v_uv arrives as the sampler's coordinate, the texel offset added and the size
++ * divided per vertex */
++/* (k_uvnorm, k_aspec and k_afull are main's first locals, not constants: glslang emits a constant made with && where it is first used, and
++ * a second use in another branch is then invalid SPIR-V) */
++/* cfg.x bits 3-7 (ge_gpu.c FA_*): bit 6 the alpha test's function is the pipeline's, bits 3-5, and bit 7 its mask is 0xFF:
++ * one comparison per pixel instead of a branch on the function */
++const int k_afunc = (k_cfg >> 3) & 7;
 +
  void main() {
 -    int flags = pc.cfg.x >> 8;
++    bool k_uvnorm = k_tnl && k_cfg >= 0 && ((k_cfg >> 8) & 1) != 0 && ((k_cfg >> 8) & (32 | 16384 | (7 << 17))) == 0;
++    bool k_aspec = k_cfg >= 0 && (k_cfg & 64) != 0;
++    bool k_afull = k_aspec && (k_cfg & 128) != 0;
 +    const int cfgx = k_cfg >= 0 ? k_cfg : pc.cfg.x;
 +    int flags = cfgx >> 8;
-+    if (k_simple) {
++    if (k_simple) {   /* (dev) the least shading with the same fragments kept: the alpha test still drops them */
 +        vec4 c = v_color;
 +        if ((flags & 32) == 0 && (flags & 1) != 0) c *= texture(u_tex, (k_tnl ? v_uv : v_uv / v_rw) / pc.texsize.xy);
++        int at = pc.cfg.y, afunc = at & 7;
++        if ((flags & 32) == 0 && afunc != 1) {
++            int av = int(c.a * 255.0 + 0.5), aref = (at >> 8) & 0xFF;
++            bool pass = afunc == 0 ? false : afunc == 2 ? av == aref : afunc == 3 ? av != aref : afunc == 4 ? av < aref
++                      : afunc == 5 ? av <= aref : afunc == 6 ? av > aref : av >= aref;
++            if (!pass) {
++                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (k_can_discard) discard;
++            }
++        }
 +        o_color = c;
 +        o_color1 = vec4(c.a);
 +        return;
 +    }
      int fbfmt = (flags >> 10) & 3;
  
-     /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
+-    /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
 -     * any discard). Per device pixel; times the render scale they are per PSP pixel. */
 -    float lod_scale = float(max(pc.bl.y, 1));
 -    vec2 duv_dx = dFdxFine(v_uv) * lod_scale, duv_dy = dFdyFine(v_uv) * lod_scale;
 -    float drw_dx = dFdxFine(v_rw) * lod_scale, drw_dy = dFdyFine(v_rw) * lod_scale;
--
++    /* The common draw's path: T&L, the texture function and the alpha test only, nothing that needs the PSP's 0-255 integer
++     * steps on the colour (fog, colour test, shader blend, stencil, colour doubling of the source alpha, level of detail, a scaled
++     * copy, clear mode). The colour is worked in the attachment's own 0-1 units, which store the same bytes; the alpha, which
++     * the test and the stored stencil read as integers, in 0-255 as below. */
++    const int k_fast_off = 32 | 8 | 128 | 256 | 4096 | 8192 | 16384 | 65536 | 2097152 | (7 << 17);
++    if (k_tnl && k_cfg >= 0 && (flags & k_fast_off) == 0) {
++        const vec4 v = (flags & 4194304) != 0 ? v_color_flat : v_color;
++        vec3 rgb = v.rgb;
++        float al = v.a * 255.0;
++        if ((flags & 1) != 0) {
++            const vec4 t = texture(u_tex, k_uvnorm ? v_uv : (v_uv + pc.texsize.zw) / pc.texsize.xy);
++            const int tf = cfgx & 7;
++            const bool rgba = (flags & 2) != 0;
++            if (tf == 1) {                       /* decal */
++                rgb = rgba ? mix(v.rgb, t.rgb, t.a) : t.rgb;
++            } else if (tf == 2) {                /* blend against TEXENVCOLOR */
++                rgb = mix(v.rgb, pc.texenv.rgb, t.rgb);
++                if (rgba) al = v.a * t.a * 255.0;
++            } else if (tf == 3) {                /* replace */
++                rgb = t.rgb;
++                if (rgba) al = t.a * 255.0;
++            } else if (tf >= 4) {                /* add */
++                rgb = v.rgb + t.rgb;
++                if (rgba) al = v.a * t.a * 255.0;
++            } else {                             /* modulate */
++                rgb = v.rgb * t.rgb;
++                if (rgba) al = v.a * t.a * 255.0;
++            }
++            if ((flags & 4) != 0) rgb *= 2.0;
++            rgb = min(rgb, vec3(1.0));
++            al = min(al, 255.0);
++        }
++        int at = pc.cfg.y, afunc = k_aspec ? k_afunc : at & 7;
++        if (afunc != 1) {
++            int amask = k_afull ? 0xFF : (at >> 16) & 0xFF;
++            int aref  = k_afull ? (at >> 8) & 0xFF : ((at >> 8) & 0xFF) & amask;
++            int av    = k_afull ? int(al + 0.5) : int(al + 0.5) & amask;
++            bool pass;
++            if      (afunc == 0) pass = false;
++            else if (afunc == 2) pass = (av == aref);
++            else if (afunc == 3) pass = (av != aref);
++            else if (afunc == 4) pass = (av <  aref);
++            else if (afunc == 5) pass = (av <= aref);
++            else if (afunc == 6) pass = (av >  aref);
++            else                 pass = (av >= aref);
++            if (!pass) {
++                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (k_can_discard) discard;
++            }
++        }
++        float sa = al;   /* the stored alpha: as the format keeps it, unsnapped under a fixed-function blend, or the constant */
++        if ((flags & 1048576) == 0) {
++            if (fbfmt == 0) sa = 255.0;
++            else if (fbfmt == 1) sa = al >= 128.0 ? 255.0 : 0.0;
++            else if (fbfmt == 2) sa = quant_chan(al, 4);
++        }
++        if ((flags & 32768) != 0) sa = float(pc.bl.z & 0xFF);
++        o_color = vec4(rgb, sa * (1.0 / 255.0));
++        if ((flags & 1048576) != 0) o_color1 = vec4(al * (1.0 / 255.0));   /* only a dual-source blend reads it */
++        return;
++    }
+ 
 -    /* PSP depth-range test: discard transform-mode pixels outside [minz,maxz]. */
 -    if ((flags & 16) != 0) {
 -        int z16 = int(gl_FragCoord.z * 65535.0 + 0.5);
 -        if (z16 < pc.cfg.z || z16 > pc.cfg.w) discard;
++    /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
 +     * any discard). Per device pixel; times the render scale (bl.y: a float's bits, ge_gpu.c) they are per PSP pixel. */
 +    float lod_scale = max(intBitsToFloat(pc.bl.y), 1.0);
 +    vec2 duv_dx = vec2(0.0), duv_dy = vec2(0.0);
@@ -98,7 +180,7 @@ index a8181551..ac0cad7f 100644
      vec4 col = v;
  
      if ((flags & 32) == 0) {
-@@ -173,14 +201,14 @@ void main() {
+@@ -173,14 +283,14 @@ void main() {
               * u = 1.0 a few ulps below it (lavapipe does at the half-scale case's first
               * pixel), and floor then takes the texel before. The rounding moves only values
               * within 1/8192 of that lattice, far below the 1/16 weight step. */
@@ -118,7 +200,7 @@ index a8181551..ac0cad7f 100644
              /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
               * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
               * own texel lattice, so nearest keeps the copy's detail and linear steps in
-@@ -188,8 +216,7 @@ void main() {
+@@ -188,8 +298,7 @@ void main() {
               * the bits clear, as for every guest texture and render target, nothing changes. */
              int tscale = ((flags >> 17) & 7) + 1;
              if (tscale > 1) uv *= float(tscale);
@@ -128,7 +210,7 @@ index a8181551..ac0cad7f 100644
              if (tscale > 1) uv /= float(tscale);
              uv += pc.texsize.zw;
              vec4 t;
-@@ -205,9 +232,9 @@ void main() {
+@@ -205,9 +314,9 @@ void main() {
                  int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
                  int detail16 = int(pc.fogcol.a);
                  if ((lcfg & 1) != 0) {
@@ -140,7 +222,7 @@ index a8181551..ac0cad7f 100644
                      vec2 dx = (duv_dx - u0 * drw_dx) / rw, dy = (duv_dy - u0 * drw_dy) / rw;
                      detail16 += lod_log16(sqrt(max(dot(dx, dx), dot(dy, dy))));
                  }
-@@ -221,7 +248,7 @@ void main() {
+@@ -221,16 +330,16 @@ void main() {
                      if (lod == 0.0) lod = 0.25;
                  }
                  t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
@@ -149,16 +231,34 @@ index a8181551..ac0cad7f 100644
                  /* A clamped primitive (through mode, so rw is 1) takes its footprint from the
                   * unclamped coordinate: a clamped band has the same minification or
                   * magnification as the rest of the primitive instead of a zero footprint. */
-@@ -230,7 +257,7 @@ void main() {
+                 vec2 gdx = duv_dx / (lod_scale * pc.texsize.xy), gdy = duv_dy / (lod_scale * pc.texsize.xy);
+                 t = textureGrad(u_tex, uv / pc.texsize.xy, gdx, gdy) * 255.0;
              } else {
-                 t = texture(u_tex, uv / pc.texsize.xy) * 255.0;
+-                t = texture(u_tex, uv / pc.texsize.xy) * 255.0;
++                t = texture(u_tex, k_uvnorm ? v_uv : uv / pc.texsize.xy) * 255.0;
              }
 -            int  tf    = pc.cfg.x & 7;
 +            int  tf    = cfgx & 7;
              bool rgba  = (flags & 2) != 0;
              float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
              vec3 rgb; float al;
-@@ -268,7 +295,22 @@ void main() {
+@@ -255,11 +364,11 @@ void main() {
+         }
+ 
+         /* Alpha test (func order matches ge.c alpha_test). */
+-        int at = pc.cfg.y, afunc = at & 7;
++        int at = pc.cfg.y, afunc = k_aspec ? k_afunc : at & 7;
+         if (afunc != 1) {
+-            int amask = (at >> 16) & 0xFF;
+-            int aref  = ((at >> 8) & 0xFF) & amask;
+-            int av    = int(col.a + 0.5) & amask;
++            int amask = k_afull ? 0xFF : (at >> 16) & 0xFF;
++            int aref  = k_afull ? (at >> 8) & 0xFF : ((at >> 8) & 0xFF) & amask;
++            int av    = k_afull ? int(col.a + 0.5) : int(col.a + 0.5) & amask;
+             bool pass;
+             if      (afunc == 0) pass = false;
+             else if (afunc == 2) pass = (av == aref);
+@@ -268,7 +377,22 @@ void main() {
              else if (afunc == 5) pass = (av <= aref);
              else if (afunc == 6) pass = (av >  aref);
              else                 pass = (av >= aref);
@@ -182,7 +282,7 @@ index a8181551..ac0cad7f 100644
          }
  
          if ((flags & 8) != 0) {
-@@ -290,11 +332,12 @@ void main() {
+@@ -290,11 +414,12 @@ void main() {
       * as in ge.c stencil_test_pass(). A failing pixel keeps its colour and takes the
       * stencil-fail op; a passing one carries the depth-pass op's value to the store.
       * The depth-fail op is KEEP (ge_gpu.c), so the pipeline depth test discards. */
@@ -196,7 +296,7 @@ index a8181551..ac0cad7f 100644
          if (fbfmt == 0) spx.a = 0;   /* a 565 pixel's stencil reads 0 (ge.c, PSP-GE-RASTER-001) */
          int smask = (pc.bl.z >> 16) & 0xFF, sref = (pc.bl.z >> 8) & 0xFF;
          int ref = sref & smask, val = spx.a & smask, sfunc = pc.bl.z & 7;
-@@ -308,7 +351,10 @@ void main() {
+@@ -308,7 +433,10 @@ void main() {
          else if (sfunc == 6) pass = ref >  val;
          else                 pass = ref >= val;
          if (!pass) {
@@ -208,7 +308,7 @@ index a8181551..ac0cad7f 100644
              stencil_fail = true;
              col = vec4(spx);
              stencil = stencil_op(pc.bl.w & 7, spx.a, sref, fbfmt);
-@@ -321,7 +367,7 @@ void main() {
+@@ -321,7 +449,7 @@ void main() {
       * integer math identical to ge.c blend_chan(). Runs BEFORE dither/quantization so
       * the 16-bit lattice snap applies to the blend RESULT, like the hardware store. */
      if ((flags & 4096) != 0 && !stencil_fail) {
@@ -217,7 +317,7 @@ index a8181551..ac0cad7f 100644
          if (fbfmt == 0) dpx.a = 0;   /* blending reads a 565 pixel's alpha as 0 (ge.c read_fb_px) */
          ivec3 s   = ivec3(col.rgb + 0.5);
          int   sa  = int(col.a + 0.5);
-@@ -344,8 +390,8 @@ void main() {
+@@ -344,8 +472,8 @@ void main() {
       * framebuffer pixel position (ge.c compose_px_rgba) — divide the device coordinate
       * by the render scale so upscaled rendering keeps the native pattern. Applies in
       * clear mode too, and post-blend when shader blending is active (hardware order). */
@@ -228,7 +328,7 @@ index a8181551..ac0cad7f 100644
          int row = pc.dith[fc.y & 3];
          int dv = (row >> ((fc.x & 3) * 8)) & 0xFF;
          if (dv >= 128) dv -= 256;           /* sign-extend packed s8 */
-@@ -357,18 +403,18 @@ void main() {
+@@ -357,18 +485,18 @@ void main() {
       * replication — identical to ge.c pack_fb + unpack_color, so the RGBA8 image and
       * guest VRAM stay bit-identical across arbitrarily many frames. The host twin's full
       * colour (65536) keeps the colour and snaps only the alpha, which holds the stencil. */
@@ -254,7 +354,7 @@ index a8181551..ac0cad7f 100644
      }
  
      /* The stored stencil is the op's value on the native lattice, under the alpha write
-@@ -384,4 +430,5 @@ void main() {
+@@ -384,4 +512,5 @@ void main() {
      if ((flags & 32768) != 0) col.a = float(pc.bl.z & 0xFF);
  
      o_color = col * (1.0 / 255.0);

@@ -163,7 +163,9 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 		// targets in fixed function with it (patches/nakagawa/0005)
 		vk::PhysicalDeviceFeatures features;
 		features.dualSrcBlend = physicalDevice.getFeatures().dualSrcBlend;
-		features.logicOp = physicalDevice.getFeatures().logicOp;	// the PSP's logic op (patches/nakagawa/0006)
+		features.logicOp = physicalDevice.getFeatures().logicOp;
+		if (getenv("DSP_OCCQ"))	// (dev) the GE's per-draw pixel counts (ge_gpu.c OCCQ)
+			features.occlusionQueryPrecise = physicalDevice.getFeatures().occlusionQueryPrecise;	// the PSP's logic op (patches/nakagawa/0006)
 		// (the PSP SDK) clip distances: the GE's renderer clips the PSP's depth range as geometry, not as a fragment discard that
 		// turns a tile GPU's hidden surface removal off (the GE8300 clips them in its tiler; Mali v7 lowers them to a discard)
 		features.shaderClipDistance = physicalDevice.getFeatures().shaderClipDistance;
@@ -607,6 +609,9 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 		}
 		cmd.setViewport(0, vk::Viewport((float)r.offset.x, (float)r.offset.y, (float)r.extent.width, (float)r.extent.height, 0.f, 1.f));
 		cmd.setScissor(0, r);
+		static const bool dev_tiny = getenv("DSP_PRESENT_TINY") != nullptr;   // (dev) one pixel drawn, the page still stored
+		if (dev_tiny)
+			cmd.setScissor(0, vk::Rect2D({ 0, 0 }, { 1, 1 }));
 	}
 	cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, set, nullptr);
 	if (exact)

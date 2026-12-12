@@ -1,8 +1,8 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-index 5d24f2e6..29ada60a 100644
+index 5d24f2e6..b79a078d 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-@@ -34,20 +34,52 @@
+@@ -34,20 +34,57 @@
   *     operands and quotients as well.
   *   - Constants that C folds (1.0f/255.0f) are their float bit patterns. */
  
@@ -38,8 +38,9 @@ index 5d24f2e6..29ada60a 100644
 +/* Vert+ (psp.vert's): k_vpad rows above and below the guest's 272 in every target */
 +layout(constant_id = 10) const float k_vpad = 0.0;
 +layout(constant_id = 11) const float k_yscale = 1.0 / 136.0;
-+/* psp.frag's push constants, cfg only: x = texfunc | flags << 8 (F_PERSP 16: the depth range), z, w = minz, maxz */
-+layout(push_constant) uniform PCV { ivec4 cfg; } pcv;
++/* psp.frag's push constants up to texsize: cfg x = texfunc | flags << 8 (F_PERSP 16: the depth range), z, w = minz, maxz;
++ * texsize xy the texture's size, zw the texel offset (k_uvnorm) */
++layout(push_constant) uniform PCV { ivec4 cfg; vec4 texenv; vec4 fogcol; vec4 texsize; } pcv;
 +/* (dev, DSP_SIMPLE_TNL=1) the position through the three matrices and nothing else: the T&L's own cost measured by its absence */
 +layout(constant_id = 12) const bool k_simple_tnl = false;
 +/* The vertex configuration (ge_shared.h ge_tnl_vcfg) as constants, not the record's words: each pipeline is compiled with only
@@ -52,6 +53,10 @@ index 5d24f2e6..29ada60a 100644
 +/* psp.frag's flags (its k_cfg >> 8; -1: all): only the outputs the pipeline's fragment shader reads are written (textured:
 + * v_uv; fog: v_fog; flat shading: v_color_flat, else v_color). v_rw and v_uvbox never (psp.frag's k_tnl). */
 +layout(constant_id = 16) const int k_fflags = -1;
++/* psp.frag's k_uvnorm, from the same flags: textured, no per-fragment level of detail (it differentiates texel units), no scaled
++ * copy, not clear mode. v_uv then leaves here as the sampler's own coordinate, (u, v) plus the texel offset over the texture's
++ * size, instead of every pixel adding and dividing (an affine map of an attribute commutes with its interpolation) */
++/* (main's first local: see psp.frag on glslang and constants made with &&) */
 +/* the PSP's depth range as two clip planes: the GPU clips the geometry, no fragment discards (a tile GPU's hidden surface
 + * removal stays on) */
 +out float gl_ClipDistance[2];
@@ -66,7 +71,7 @@ index 5d24f2e6..29ada60a 100644
  #define P_WORLD    0
  #define P_VIEW     12
  #define P_PROJ     24
-@@ -71,17 +103,72 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
+@@ -71,17 +108,72 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
  #define P_LIGHT    175
  #define L_WORDS    18     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3] */
  
@@ -145,7 +150,7 @@ index 5d24f2e6..29ada60a 100644
  
  /* The significand of a nonzero float as an integer with its leading one at bit 23, and the
   * biased exponent e for which |a| = m * 2^(e - 150); a subnormal is normalised. */
-@@ -97,62 +184,13 @@ uint sig24(uint ua, out int e) {
+@@ -97,62 +189,13 @@ uint sig24(uint ua, out int e) {
   * whose quotient does not overflow: restoring division of the 24-bit significands, 24 bits
   * plus a round bit, and a sticky bit; a quotient below the normal range is shifted into the
   * subnormal range before it is rounded. */
@@ -211,7 +216,7 @@ index 5d24f2e6..29ada60a 100644
  
  /* ge_powf (ge.c): the specular and powered-diffuse power, in the subset of C and GLSL the two
   * share. The blocks between the BEGIN and END markers are the same text as in ge.c; these
-@@ -280,110 +318,12 @@ uvec2 ge_pow_mul(uvec2 a, uvec2 b) { return ge_pow_mul_limbs(a, b); }
+@@ -280,110 +323,12 @@ uvec2 ge_pow_mul(uvec2 a, uvec2 b) { return ge_pow_mul_limbs(a, b); }
   * exact; a six-term series gives log2(1 + a). |y log2 x| is formed in 16.48 fixed point and
   * split as n + g, and 2^g = 2^(j/64) 2^d with GE_POW_E[j] and a five-term series in d. A NaN
   * x or y is returned as is, a negative x or y gives NaN, x^0 is 1 and 0^y is +0. */
@@ -327,7 +332,7 @@ index 5d24f2e6..29ada60a 100644
  }
  /* ---- END ge_powf ---- */
  
-@@ -392,55 +332,126 @@ int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+@@ -392,55 +337,127 @@ int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
  
  /* ge.c mat43_mul: o = m[0..2] x + m[3..5] y + m[6..8] z + m[9..11], left to right. */
  vec3 mat43(int at, vec3 p) {
@@ -432,6 +437,7 @@ index 5d24f2e6..29ada60a 100644
 +
  void main() {
 -    s_base = (in_param + uint(gl_InstanceIndex)) * uint(P_WORDS);
++    bool k_uvnorm = k_fflags >= 0 && (k_fflags & 1) != 0 && (k_fflags & (32 | 16384 | (7 << 17))) == 0;
 +    if (k_simple_tnl) {
 +        vec3 sp = dec3s(in_off + (k_vf0 & 255u), k_vf1 & 15u);
 +        vec4 c = mat44(P_PROJ, mat43(P_VIEW, mat43(P_WORLD, sp)));
@@ -480,7 +486,7 @@ index 5d24f2e6..29ada60a 100644
      }
  
      /* transform_model_vtx_clip */
-@@ -449,29 +460,51 @@ void main() {
+@@ -449,29 +466,51 @@ void main() {
      vec4 clip = mat44(P_PROJ, cp);
  
      float fog = 1.0;
@@ -540,7 +546,7 @@ index 5d24f2e6..29ada60a 100644
          int la = (mupd & 1u) != 0u ? clamp8((a * int(pu(P_AMBALPHA)) + 127) / 255) : int(pu(P_LITALPHA));
          float mar = pf(P_MATAMB + 0), mag = pf(P_MATAMB + 1), mab = pf(P_MATAMB + 2);
          float mdr = pf(P_MATDIF + 0), mdg = pf(P_MATDIF + 1), mdb = pf(P_MATDIF + 2);
-@@ -480,70 +513,69 @@ void main() {
+@@ -480,70 +519,70 @@ void main() {
          if ((mupd & 1u) != 0u) { mar = vrf; mag = vgf; mab = vbf; }
          if ((mupd & 2u) != 0u) { mdr = vrf; mdg = vgf; mdb = vbf; }
          if ((mupd & 4u) != 0u) { msr = vrf; msg = vgf; msb = vbf; }
@@ -666,7 +672,8 @@ index 5d24f2e6..29ada60a 100644
 +    gl_Position = cpos;
 +    depth_range(cpos);
 +    const bool shades = k_fflags < 0 || (k_fflags & 32) == 0;   /* not clear mode */
-+    if (shades && (k_fflags < 0 || (k_fflags & 1) != 0)) v_uv = vec2(u, tv);
++    if (shades && (k_fflags < 0 || (k_fflags & 1) != 0))
++        v_uv = k_uvnorm ? (vec2(u, tv) + pcv.texsize.zw) / pcv.texsize.xy : vec2(u, tv);
 +    if (shades && (k_fflags < 0 || (k_fflags & 8) != 0)) v_fog = fog;
 +    const vec4 col = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
 +                          div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
