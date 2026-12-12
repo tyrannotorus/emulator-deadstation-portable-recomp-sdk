@@ -1,0 +1,24 @@
+diff --git a/src/rt/sr_coro.h b/src/rt/sr_coro.h
+index a7a52a38..853c31ac 100644
+--- a/src/rt/sr_coro.h
++++ b/src/rt/sr_coro.h
+@@ -39,11 +39,16 @@
+ /* POSIX stacks get this much PROT_NONE address space below their usable range (rounded up to
+  * the page size), so a frame that overruns the stack faults instead of writing into the next
+  * mapping, which is usually another guest thread's stack. Windows fiber stacks already end in
+- * the kernel's guard page. No handler is installed: the named stop is the runtime's host-stack
+- * bound (#854, #855; SR_HOST_STACK_CHECK in recomp.h), which stops well before the band. */
+-#define SR_CORO_STACK_GUARD_BYTES ((size_t)64u << 10)
++ * the kernel's guard page. Under fastmem the band is the host-stack bound (#854, #855;
++ * SR_HOST_STACK_CHECK in recomp.h): fastmem's fault handler takes its fault on the scheduler
++ * thread's alternate signal stack (sr_coro_main) and makes the named stop. It is larger than
++ * any host frame (the biggest, ge_run_list_inner, is 384 KiB), so no frame steps over it. */
++#define SR_CORO_STACK_GUARD_BYTES ((size_t)1u << 20)
+ 
+ typedef struct SrCoro SrCoro;
++
++/* 1 when addr lies in the guard band of the coroutine running on this OS thread (POSIX); 0 otherwise and on Windows */
++int sr_coro_guard_hit(uintptr_t addr);
+ typedef void (*SrCoroFn)(void *arg);
+ 
+ /* Adopt the current OS thread as the "main" coroutine (the scheduler side), before creating or

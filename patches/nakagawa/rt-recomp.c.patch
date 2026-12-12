@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.c b/src/rt/recomp.c
-index 6acf9bc7..ffe5d0c6 100644
+index 6acf9bc7..f31d38e7 100644
 --- a/src/rt/recomp.c
 +++ b/src/rt/recomp.c
 @@ -33,7 +33,9 @@
@@ -12,7 +12,7 @@ index 6acf9bc7..ffe5d0c6 100644
  #include "nested_frames.h"
  #include "dispatch_table.h"   /* guest code-address table + primitives (issue #45) */
  #include "guest_interp.h"     /* executable-span interpreter floor (issue #116) */
-@@ -247,6 +249,257 @@ static void sr_nan_trap_dump_context(void) {
+@@ -247,6 +249,262 @@ static void sr_nan_trap_dump_context(void) {
  }
  #endif
  
@@ -25,6 +25,7 @@ index 6acf9bc7..ffe5d0c6 100644
 +#include <signal.h>
 +#include <ucontext.h>
 +#include <unistd.h>
++#include "sr_coro.h"
 +
 +static struct sigaction s_fm_prev_segv, s_fm_prev_bus;
 +static atomic_ulong s_fm_faults, s_fm_pages;
@@ -188,6 +189,10 @@ index 6acf9bc7..ffe5d0c6 100644
 +    ucontext_t *uc = (ucontext_t *)ctx;
 +    const uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
 +    const uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
++    if (sig == SIGSEGV && sr_coro_guard_hit((uintptr_t)fa)) {   /* SR_HOST_STACK_CHECK's bound (recomp.h) */
++        fm_say("a host frame ran into its coroutine's stack guard", 0ul, 0u, pc, 0u);
++        sr_host_stack_overrun();
++    }
 +    if (fa >= SR_MEM_FIXED_ARENA && fa < SR_MEM_FIXED_ARENA + 0x100000000ull) {
 +        /* a store into plain VRAM (its read-only pages refuse only stores): the page opened, the store goes again */
 +        const uint64_t g = fa - SR_MEM_FIXED_ARENA;
@@ -257,7 +262,7 @@ index 6acf9bc7..ffe5d0c6 100644
 +    struct sigaction sa;
 +    memset(&sa, 0, sizeof(sa));
 +    sa.sa_sigaction = fm_handler;
-+    sa.sa_flags = SA_SIGINFO;
++    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* a guest coroutine's stack overrun runs it on the alternate stack (sr_coro_main) */
 +    sigemptyset(&sa.sa_mask);
 +    if (sigaction(SIGSEGV, &sa, &s_fm_prev_segv) != 0 || sigaction(SIGBUS, &sa, &s_fm_prev_bus) != 0) {
 +        fprintf(stderr, "sr_mem_init: guest memory: the fault handler can't be installed\n");
@@ -270,7 +275,7 @@ index 6acf9bc7..ffe5d0c6 100644
  void sr_mem_init(void) {
  #ifdef SR_NAN_TRAP
      sr_nan_trap_context_hook = sr_nan_trap_dump_context;
-@@ -254,11 +507,26 @@ void sr_mem_init(void) {
+@@ -254,11 +512,26 @@ void sr_mem_init(void) {
      if (!g_mem) {
          /* Arena covers guest physical [0, 0x0c000000). RAM at 0x08000000, VRAM at 0x04000000.
           * We set g_mem to the guest RAM base (SR_RAM_BASE) so guest 0x08000000 maps to g_mem. */
@@ -297,7 +302,7 @@ index 6acf9bc7..ffe5d0c6 100644
          g_mem = arena + 0x08000000u;
          g_sr_heap_watch = getenv("SR_HEAP_WATCH") ? 1 : 0;
          if (g_sr_heap_watch) {
-@@ -749,7 +1017,7 @@ static void sr_heap_free_block(uint32_t hdr, uint32_t size) {
+@@ -749,7 +1022,7 @@ static void sr_heap_free_block(uint32_t hdr, uint32_t size) {
                      size += pfoot;
                      s_heap_internal_write++;
                      MEM_W32(hdr - 4u, 0u);   /* predecessor's old footer -> interior */
@@ -306,7 +311,7 @@ index 6acf9bc7..ffe5d0c6 100644
                      MEM_W32(hdr + 4u, 0u);
                      MEM_W32(prev_hdr + 4u, size);
                      MEM_W32(prev_hdr + size - 4u, size);
-@@ -1415,7 +1683,19 @@ float sr_vfpu_log2(float x){
+@@ -1415,7 +1688,19 @@ float sr_vfpu_log2(float x){
  
  /* ---- VFPU prefix application (ports of PPSSPP ApplyPrefixST / ApplyPrefixD) ---- */
  
@@ -327,7 +332,7 @@ index 6acf9bc7..ffe5d0c6 100644
  
  void sr_vread(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
      if (n > 4) n = 4;  /* vector lanes are at most 4; the codegen always passes <=4 */
-@@ -1424,54 +1704,12 @@ void sr_vread(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t p
+@@ -1424,54 +1709,12 @@ void sr_vread(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t p
          r[i] = s->v[idx[i]];
      if (prefix == 0xe4)  /* identity */
          return;
@@ -385,7 +390,7 @@ index 6acf9bc7..ffe5d0c6 100644
      for (int i = 0; i < n; i++)
          if (!((dprefix >> (8 + i)) & 1))  /* write mask */
              s->v[idx[i]] = d[i];
-@@ -1501,14 +1739,88 @@ static SrDispatchTable g_dtab;
+@@ -1501,14 +1744,88 @@ static SrDispatchTable g_dtab;
   * executes and the count drops below the expected total. */
  static uint32_t s_register_count = 0;
  
@@ -474,7 +479,21 @@ index 6acf9bc7..ffe5d0c6 100644
      /* A bound runtime-placed module is the only authority for its image range
       * (src/rt/guest_interp.c): a static registration at the same address belongs
       * to some other image and must never run there. */
-@@ -2205,19 +2517,22 @@ static int dispatch_run_interp(
+@@ -1924,6 +2241,13 @@ static void dispatch_report_host_stack_boundary(int result) {
+     dispatch_record_semantic_stop_issue(boundary, 855u);
+ }
+ 
++void sr_host_stack_overrun(void) {
++    dispatch_report_host_stack_boundary(SR_GUEST_INTERP_HOST_STACK_EXHAUSTED);
++    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0u, 0u, 0u);
++    fflush(stderr);
++    exit(1);
++}
++
+ /* A generated body that makes direct calls found its frame outside sr_host_stack_window
+  * (SR_HOST_STACK_CHECK, recomp.h): take the dispatcher's measurement. Exhausted or unknown
+  * bounds stop exactly as a dispatched transfer does. Otherwise refill the window so the frames
+@@ -2205,19 +2529,22 @@ static int dispatch_run_interp(
      return (int)interp_result;
  }
  
@@ -504,7 +523,7 @@ index 6acf9bc7..ffe5d0c6 100644
  }
  
  void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
-@@ -2225,29 +2540,15 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
+@@ -2225,29 +2552,15 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
  #ifdef SR_VERIFY
      sr_verify_note_preempt("stack-swap");
  #endif
@@ -537,7 +556,7 @@ index 6acf9bc7..ffe5d0c6 100644
      memset(stack, 0, sizeof(*stack));
  }
  
-@@ -2256,104 +2557,48 @@ void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+@@ -2256,104 +2569,48 @@ void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
  #ifdef SR_VERIFY
      sr_verify_note_preempt("callback-or-interrupt");
  #endif
@@ -563,12 +582,14 @@ index 6acf9bc7..ffe5d0c6 100644
                  "return-boundary depth (expected %zu, got %zu)\n",
                  owner && owner[0] ? owner : "guest callback/interrupt",
 -                scope->depth, sr_aot_return_boundary_depth);
--        if (s) {
--            s->flow_kind = SR_FLOW_FATAL;
--            s->flow_target = call_pc;
--            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
--        }
--    }
++                sr_aot_return_boundary_count(scope->top, NULL),
++                sr_aot_return_boundary_count(sr_aot_return_boundary_top, NULL));
+         if (s) {
+             s->flow_kind = SR_FLOW_FATAL;
+             s->flow_target = call_pc;
+             sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
+         }
+     }
 -    if (scope->depth <= sr_aot_return_boundary_capacity) {
 -        sr_aot_return_boundary_depth = scope->depth;
 -        sr_aot_return_boundary_top = scope->depth
@@ -578,16 +599,14 @@ index 6acf9bc7..ffe5d0c6 100644
 -        sr_aot_return_boundary_depth = 0u;
 -        sr_aot_return_boundary_top = NULL;
 -        sr_aot_return_boundary_floor = 0u;
-+                sr_aot_return_boundary_count(scope->top, NULL),
-+                sr_aot_return_boundary_count(sr_aot_return_boundary_top, NULL));
-         if (s) {
+-        if (s) {
 -            const uint32_t call_pc = s->pc;
-             s->flow_kind = SR_FLOW_FATAL;
-             s->flow_target = call_pc;
-             sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
-         }
+-            s->flow_kind = SR_FLOW_FATAL;
+-            s->flow_target = call_pc;
+-            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
+-        }
 -        return 1;
-     }
+-    }
 +    sr_aot_return_boundary_top = scope->top;
 +    sr_aot_return_boundary_floor = scope->previous_floor;
      return corrupt;
@@ -655,7 +674,7 @@ index 6acf9bc7..ffe5d0c6 100644
      boundary->call_sp = s->r[29];
      boundary->dispatch_owned = 0u;
      boundary->unwinding = 0u;
-@@ -2375,7 +2620,7 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
+@@ -2375,7 +2632,7 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
   * stay with sr_aot_return_boundary_end (#1034). */
  int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target) {
      SrAotReturnBoundary *top = sr_aot_return_boundary_top;
@@ -664,7 +683,7 @@ index 6acf9bc7..ffe5d0c6 100644
          top->state != s || !top->has_resume_pc || top->resume_pc != target) {
          return 0;
      }
-@@ -2384,9 +2629,8 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target) {
+@@ -2384,9 +2641,8 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target) {
  }
  
  int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp) {
@@ -676,7 +695,7 @@ index 6acf9bc7..ffe5d0c6 100644
          if (enclosing->state != s) return 0;
          if (enclosing->has_resume_pc && enclosing->resume_pc == target &&
              enclosing->call_sp <= sp) {
-@@ -2398,7 +2642,7 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
+@@ -2398,7 +2654,7 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
  
  int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc) {
      SrAotReturnBoundary *top = sr_aot_return_boundary_top;
@@ -685,7 +704,7 @@ index 6acf9bc7..ffe5d0c6 100644
          top->state != s || !top->has_resume_pc ||
          (resume_pc != NULL && top->resume_pc != *resume_pc)) {
          return 0;
-@@ -2433,13 +2677,13 @@ static uint64_t s_aot_return_unwinds;
+@@ -2433,13 +2689,13 @@ static uint64_t s_aot_return_unwinds;
  uint64_t sr_aot_return_unwind_count(void) { return s_aot_return_unwinds; }
  
  static int sr_aot_return_boundary_unwind_to(CpuState *s, uint32_t target) {
@@ -704,7 +723,7 @@ index 6acf9bc7..ffe5d0c6 100644
              enclosing->observed_target = UINT64_C(0x100000000) | target;
              enclosing->unwinding = 2u;  /* the unwind ends here */
              s_aot_return_unwinds++;
-@@ -2466,14 +2710,14 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
+@@ -2466,14 +2722,14 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
                                                      uint32_t target) {
      const uint32_t sp = s->r[29];
      if (returned->call_sp > sp) return 0;
@@ -724,7 +743,7 @@ index 6acf9bc7..ffe5d0c6 100644
              enclosing->observed_target = UINT64_C(0x100000000) | target;
              enclosing->unwinding = 3u;  /* its callee runs again from the target */
              enclosing->resume_sp = sp;
-@@ -2485,10 +2729,10 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
+@@ -2485,10 +2741,10 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
      return 0;
  }
  
@@ -738,7 +757,7 @@ index 6acf9bc7..ffe5d0c6 100644
              fprintf(stderr,
                      "SEMANTIC_BOUNDARY: AOT_RETURN_SCOPE_POP: guest callback/interrupt "
                      "attempted to pop an interrupted return boundary\n");
-@@ -2504,10 +2748,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
+@@ -2504,10 +2760,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
          sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
          return 1;
      }
@@ -750,7 +769,7 @@ index 6acf9bc7..ffe5d0c6 100644
          const uint32_t call_pc = s->pc;
          fprintf(stderr,
                  "SEMANTIC_BOUNDARY: AOT_RETURN_TRACKING_CORRUPT: call at 0x%08" PRIx32
-@@ -2522,9 +2763,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
+@@ -2522,9 +2775,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
  #ifdef SR_VERIFY
      sr_verify_end(s, boundary);
  #endif
@@ -761,7 +780,7 @@ index 6acf9bc7..ffe5d0c6 100644
  
      /* A fatal mismatch found in a nested direct call must return through every
       * generated caller without executing its guest continuation. */
-@@ -2545,8 +2784,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
+@@ -2545,8 +2796,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
           * this call's resume PC. The interpreter floor runs it: a callable native body at the
           * target would restore an entry $sp the frame never had; the native calls it makes
           * run natively as usual. */
@@ -771,7 +790,7 @@ index 6acf9bc7..ffe5d0c6 100644
          const uint32_t target = (uint32_t)boundary->observed_target;
          const uint32_t resume_pc = boundary->resume_pc;
          const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc };
-@@ -2607,23 +2845,21 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
+@@ -2607,23 +2857,21 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
          ? !call_boundary->site_boundary
          : !(drain == SR_DRAIN_SEGMENT && sr_aot_return_boundary_top != NULL &&
              sr_aot_return_boundary_top->state == s);
@@ -799,7 +818,7 @@ index 6acf9bc7..ffe5d0c6 100644
      }
  #ifdef SR_VERIFY
      /* A continuation is the rest of a call already under way, not a call to sample. */
-@@ -2645,7 +2881,7 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
+@@ -2645,7 +2893,7 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
          if (drain == SR_DRAIN_CHAIN) sr_tail_drain(s);
          else sr_tail_drain_segment(s);
      }
@@ -808,7 +827,7 @@ index 6acf9bc7..ffe5d0c6 100644
      sr_exec_leave(exec_previous);
      if (sr_perf_enabled) sr_perf_aot_end();
  }
-@@ -2672,6 +2908,19 @@ static int dispatch_try_with_boundary(
+@@ -2672,6 +2920,19 @@ static int dispatch_try_with_boundary(
      const SrGuestInterpCallBoundary *call_boundary,
      int drain) {
      sr_tail_assert_empty("tail-transfer-live-at-dispatch");
@@ -828,7 +847,7 @@ index 6acf9bc7..ffe5d0c6 100644
      /* The per-instruction VFPU fallback below adds no host frame (codegen keeps executing
       * the owning native function), so the stack preflight runs only for transfers that can
       * enter another translated body. */
-@@ -2945,6 +3194,37 @@ static int dispatch_try(CpuState *s, uint32_t target) {
+@@ -2945,6 +3206,37 @@ static int dispatch_try(CpuState *s, uint32_t target) {
  }
  
  void dispatch_tail_step(CpuState *s, uint32_t target) {
@@ -866,7 +885,7 @@ index 6acf9bc7..ffe5d0c6 100644
      if (dispatch_try_with_boundary(s, target, NULL, SR_DRAIN_SEGMENT) < 0) {
          sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, 0u, 0u);
          fflush(stderr);
-@@ -2995,10 +3275,49 @@ volatile int sr_dispatch_unwind_requested;
+@@ -2995,10 +3287,49 @@ volatile int sr_dispatch_unwind_requested;
   * frame to -- returns into this boundary, and a return elsewhere (a longjmp) unwinds the
   * frames between as it does natively (#1034, #1935). */
  int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
@@ -917,7 +936,7 @@ index 6acf9bc7..ffe5d0c6 100644
  #ifdef SR_VERIFY
      sr_verify_suppress_direct = 0;
  #endif
-@@ -3006,14 +3325,14 @@ int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
+@@ -3006,14 +3337,14 @@ int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
      if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
          if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
              /* The COSIM guest lane refused an import: unwind as a direct call does. */
@@ -934,7 +953,7 @@ index 6acf9bc7..ffe5d0c6 100644
  }
  
  /* An interpreted linked call hands its live frame to a native body (the interpreter's AOT
-@@ -3035,7 +3354,7 @@ int dispatch_call_continue(CpuState *s, uint32_t target, const SrGuestInterpCall
+@@ -3035,7 +3366,7 @@ int dispatch_call_continue(CpuState *s, uint32_t target, const SrGuestInterpCall
      }
      if (!call->site_boundary) return 0;
      const SrAotReturnBoundary *site = sr_aot_return_boundary_top;

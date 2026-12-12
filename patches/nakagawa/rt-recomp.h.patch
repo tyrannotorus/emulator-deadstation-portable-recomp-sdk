@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.h b/src/rt/recomp.h
-index 5ec189af..fd1b20ae 100644
+index 5ec189af..89c8f696 100644
 --- a/src/rt/recomp.h
 +++ b/src/rt/recomp.h
 @@ -269,6 +269,27 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
@@ -532,7 +532,25 @@ index 5ec189af..fd1b20ae 100644
  }
  /* A recorded transfer must never survive to a yield, syscall or new dispatch. */
  static inline void sr_tail_assert_empty(const char *where) {
-@@ -2255,6 +2560,64 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2209,8 +2514,17 @@ typedef struct {
+ } SrHostStackWindow;
+ extern SrHostStackWindow sr_host_stack_window;
+ void  sr_host_stack_entry_slow(uint32_t entry, uintptr_t frame);
++/* A host frame faulted in the running coroutine's guard band: the stop sr_host_stack_entry_slow makes when the stack is spent */
++__attribute__((noreturn)) void sr_host_stack_overrun(void);
++#ifdef SR_FASTMEM
++/* Under fastmem the guard band below each guest coroutine's stack (sr_coro.c: 1 MiB, more than any host frame) is the bound: its
++ * fault reaches fastmem's handler on the scheduler thread's alternate stack, which makes this stop (sr_host_stack_overrun). No
++ * test at each entry, no frame pointer forced. */
++#define SR_HOST_STACK_CHECK(entry) ((void)(entry))
++#else
+ #define SR_HOST_STACK_CHECK(entry) \
+     SR_HOST_STACK_CHECK_FRAME((entry), (uintptr_t)__builtin_frame_address(0))
++#endif
+ /* The same check for a frame address the caller supplies: the LLVM backend (#330) passes
+  * its body's own frame (llvm.frameaddress) through src/rt/llvm_abi.c. */
+ #define SR_HOST_STACK_CHECK_FRAME(entry, frame) do { \
+@@ -2255,6 +2569,64 @@ uint64_t sr_profile_test_lookup_drops(void);
  #define SR_VERIFY_NOTE_YIELD() ((void)0)
  #endif
  
@@ -597,7 +615,7 @@ index 5ec189af..fd1b20ae 100644
  #define SR_YIELD(s, target_pc) do { \
      if (__builtin_expect(g_prof_enabled, 0)) { \
          sr_profile_block(target_pc); \
-@@ -2267,6 +2630,7 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2267,6 +2639,7 @@ uint64_t sr_profile_test_lookup_drops(void);
          } \
      } \
  } while (0)

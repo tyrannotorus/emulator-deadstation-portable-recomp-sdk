@@ -1,0 +1,50 @@
+diff --git a/src/rt/sr_coro.c b/src/rt/sr_coro.c
+index 6f56c368..3fe392ca 100644
+--- a/src/rt/sr_coro.c
++++ b/src/rt/sr_coro.c
+@@ -253,6 +253,7 @@ static _Thread_local SrCoro *s_current;
+ static _Thread_local SrCoro *s_main;    /* the adopted scheduler coroutine (park target) */
+ 
+ SrCoro *sr_coro_current(void) { return s_current; }
++int sr_coro_guard_hit(uintptr_t addr) { (void)addr; return 0; }   /* fiber stacks end in the kernel's guard page */
+ 
+ int sr_coro_stack_remaining(size_t *remaining_out) {
+     volatile unsigned char marker = 0;
+@@ -372,6 +373,7 @@ int sr_coro_thread_stack_calls_switch(void) { return 0; }
+ 
+ #if !defined(SR_CORO_ASM)
+ #include <ucontext.h>
++#include <signal.h>
+ #endif
+ #include <sys/mman.h>
+ #include <pthread.h>
+@@ -618,10 +620,29 @@ static int coro_initial_frame(SrCoro *c) {
+ }
+ #endif
+ 
++int sr_coro_guard_hit(uintptr_t addr) {
++    const SrCoro *c = s_current;
++    return c && c->map && addr >= (uintptr_t)c->map && addr < (uintptr_t)c->stack;
++}
++
+ SrCoro *sr_coro_main(void) {
+     /* Match the Windows backend: adoption is a one-time operation per OS thread
+      * and repeated calls return the established scheduler identity. */
+     if (s_main) return s_main;
++    /* An alternate signal stack for this thread: a coroutine stack overrun faults in its guard band with no stack left to run a
++     * handler on (fastmem's handler makes the named stop, SR_HOST_STACK_CHECK in recomp.h) */
++    {
++        const size_t alt = (size_t)256u << 10;
++        void *mem = mmap(NULL, alt, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        stack_t ss;
++        memset(&ss, 0, sizeof(ss));
++        ss.ss_sp = mem;
++        ss.ss_size = alt;
++        if (mem == MAP_FAILED || sigaltstack(&ss, NULL) != 0) {
++            fprintf(stderr, "sr_coro_main: the alternate signal stack can't be set up\n");
++            abort();
++        }
++    }
+     SrCoro *c = (SrCoro *)calloc(1, sizeof(*c));
+     if (!c) return NULL;
+     c->is_main = 1;
