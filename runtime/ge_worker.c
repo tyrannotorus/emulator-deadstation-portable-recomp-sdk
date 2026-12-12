@@ -18,7 +18,7 @@
 
 void sr_gpu_vram_dirty(uint32_t addr, uint32_t bytes);
 extern unsigned long g_ge_list_commands;
-void gegpu_dev_counts(uint64_t out[5]) __attribute__((weak));
+void gegpu_dev_counts(uint64_t out[7]) __attribute__((weak));
 void gegpu_dev_phase_line(void) __attribute__((weak));
 void ge_dev_drawn_fbs(char *out, size_t n) __attribute__((weak));   /* (dev) DSP_PRESENTLOG=1 */   /* (dev) SR_GPU_CPU_PROFILE=1: the renderer's phases */   /* the GPU backend's (ge_gpu.c): passes, batches, submits, texture
 								   updates, new textures */
@@ -154,7 +154,7 @@ static void *worker(void *arg)
 		brick_affinity(1);	/* the GE's display-list thread: core 1 (brick/affinity.c) */
 	const char *tm = getenv("DSP_HLETIME");
 	const int timing = tm && tm[0] == '1';
-	uint64_t t_last = wnow(), busy = 0, idle = 0, presents = 0, runs = 0, commands = 0, prims = 0, dev0[5] = { 0, 0, 0, 0, 0 };
+	uint64_t t_last = wnow(), busy = 0, idle = 0, presents = 0, runs = 0, commands = 0, prims = 0, dev0[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	uint64_t frame_busy = 0, frame_longest = 0;
 	pthread_mutex_lock(&s_m);
 	for (;;) {
@@ -236,16 +236,17 @@ static void *worker(void *arg)
 			}
 			if (w2 - t_last >= 1000000000ull) {
 				const double span = (double)(w2 - t_last);
-				uint64_t dev[5] = { 0, 0, 0, 0, 0 };
+				uint64_t dev[7] = { 0, 0, 0, 0, 0, 0, 0 };
 				if (gegpu_dev_counts)
 					gegpu_dev_counts(dev);
 				const uint64_t pf = presents ? presents : 1u;
 				fprintf(stderr, "ge worker: busy %.0f%%, waiting for work %.0f%%, %llu presents; a frame: %llu commands, %llu PRIMs, "
-						"%llu render passes, %llu batches, %llu submits, %llu textures updated, %llu new; %llu KB of VRAM the CPU wrote; %llu runs; "
+						"%llu render passes, %llu batches, %llu indices drawn (%llu T&L), %llu submits, %llu textures updated, %llu new; %llu KB of VRAM the CPU wrote; %llu runs; "
 						"longest frame of work %.1f ms\n",
 						100.0 * (double)busy / span, 100.0 * (double)idle / span, (unsigned long long)presents,
 						(unsigned long long)(commands / pf), (unsigned long long)(prims / pf), (unsigned long long)((dev[0] - dev0[0]) / pf),
-						(unsigned long long)((dev[1] - dev0[1]) / pf), (unsigned long long)((dev[2] - dev0[2]) / pf),
+						(unsigned long long)((dev[1] - dev0[1]) / pf), (unsigned long long)((dev[5] - dev0[5]) / pf),
+						(unsigned long long)((dev[6] - dev0[6]) / pf), (unsigned long long)((dev[2] - dev0[2]) / pf),
 						(unsigned long long)((dev[3] - dev0[3]) / pf), (unsigned long long)((dev[4] - dev0[4]) / pf),
 						(unsigned long long)(s_dirty_bytes / pf / 1024u), (unsigned long long)(runs / pf), (double)frame_longest * 1e-6);
 				if (split() && ge_split_dev) {

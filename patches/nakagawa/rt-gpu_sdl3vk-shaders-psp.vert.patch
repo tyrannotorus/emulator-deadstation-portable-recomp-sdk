@@ -1,8 +1,8 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.vert b/src/rt/gpu_sdl3vk/shaders/psp.vert
-index cf777238..0009706e 100644
+index cf777238..65252f27 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.vert
-@@ -17,24 +17,30 @@ layout(location = 2) in float in_fog;   /* per-vertex fog factor, 1 = no fog */
+@@ -17,24 +17,38 @@ layout(location = 2) in float in_fog;   /* per-vertex fog factor, 1 = no fog */
  layout(location = 3) in vec4 in_color;  /* UNORM8 RGBA */
  layout(location = 4) in vec4 in_box;    /* edge clamp range (u0, v0, u1, v1); u0 > u1 or v0 > v1: free */
  
@@ -22,6 +22,9 @@ index cf777238..0009706e 100644
 + * 272 + 2 * k_vpad rows span NDC y [-1, 1] (k_yscale = 2 / (272 + 2 * k_vpad)) */
 +layout(constant_id = 10) const float k_vpad = 0.0;
 +layout(constant_id = 11) const float k_yscale = 1.0 / 136.0;
++/* psp.frag's push constants, cfg only (psp_tnl.vert's depth_range) */
++layout(push_constant) uniform PCV { ivec4 cfg; } pcv;
++out float gl_ClipDistance[2];
  
  void main() {
      gl_Position = vec4(in_pos.x * (1.0 / 256.0) - 1.0,
@@ -35,4 +38,9 @@ index cf777238..0009706e 100644
      v_color = in_color;
 +    v_color_flat = in_color;
      v_uvbox = in_box;
++    /* the PSP's depth range in transform mode (F_PERSP) as two clip planes, as psp_tnl.vert's depth_range */
++    float lo = -1.0, hi = 65536.0;
++    if ((pcv.cfg.x & (16 << 8)) != 0) { lo = float(pcv.cfg.z) - 0.5; hi = float(pcv.cfg.w) + 0.5; }
++    gl_ClipDistance[0] = gl_Position.z - lo * (1.0 / 65535.0);
++    gl_ClipDistance[1] = hi * (1.0 / 65535.0) - gl_Position.z;
  }
