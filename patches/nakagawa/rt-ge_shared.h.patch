@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge_shared.h b/src/rt/ge_shared.h
-index 803247d3..720ee9c5 100644
+index 803247d3..d1f80327 100644
 --- a/src/rt/ge_shared.h
 +++ b/src/rt/ge_shared.h
 @@ -401,12 +401,31 @@ typedef struct GeTnlParams {
@@ -84,3 +84,13 @@ index 803247d3..720ee9c5 100644
  /* Implemented in ge.c. */
  void      ge_set_gpu_hooks(const GeGpuHooks *h);
  const GeGpuHooks *ge_get_gpu_hooks(void);
+@@ -522,6 +582,9 @@ void      ge_decode_tex_rgba(uint32_t *out);
+  * address, buffer width and size (tex_mip_*), with level 0's format, swizzle and CLUT.
+  * out must hold that level's (1 << tex_mip_wlog2) * (1 << tex_mip_hlog2) words. */
+ void      ge_decode_tex_level_rgba(uint32_t level, uint32_t *out);
++/* The lowest alpha of the texels the last ge_decode_tex_rgba / ge_decode_tex_level_rgba wrote, when the decode knew it without
++ * reading them back (a CLUT4/CLUT8 level: its palette entries the texels use); -1 when the caller must scan them. */
++int       ge_decoded_tex_amin(void);
+ /* Decode one linear surface of guest memory to RGBA8 for the developer VRAM viewer (#314):
+  * format 0-3 is a colour PSM (5650, 5551, 4444, 8888) expanded as the texture decoder does,
+  * 11 is DEPTH16 shown as the VRAMDUMP decoder shows it. `stride` is in pixels. The whole

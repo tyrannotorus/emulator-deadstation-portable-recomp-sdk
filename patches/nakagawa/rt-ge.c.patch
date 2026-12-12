@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge.c b/src/rt/ge.c
-index daf2aead..7813fadb 100644
+index daf2aead..b3d67c82 100644
 --- a/src/rt/ge.c
 +++ b/src/rt/ge.c
 @@ -175,7 +175,17 @@ enum {
@@ -187,7 +187,164 @@ index daf2aead..7813fadb 100644
  }
  static void vtx_linear_end(void) { s_vtx_linear = 0; }
  
-@@ -4431,6 +4522,16 @@ static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
+@@ -2159,10 +2250,40 @@ static void tex_decode_host_begin(const TexLevel *t) {
+ }
+ static void tex_decode_host_end(void) { s_tex_host = NULL; }
+ 
++/* Whether a swizzled level can be read a block at a time. texel_offset's swizzled layout is 128-byte blocks of 16 bytes by 8
++ * rows, left to right, then down a band of 8 rows: a texel's byte is at (v / 8) * pitch * bits + (u * bits / 128) * 128 +
++ * (v % 8) * 16 + its byte in the block row, exactly when a row's bits (pitch * bits) are whole blocks. With the level's
++ * width whole block columns and its height whole bands, every block row read is a run of texels of one output row. */
++static int tex_swizzle_blocks(const TexLevel *t, uint32_t bits, uint32_t pitch) {
++    return ((uint64_t)pitch * bits) % 128u == 0 && ((uint64_t)(uint32_t)t->w * bits) % 128u == 0 && (t->h & 7) == 0;
++}
++
++/* CLUT4 texels from bytes: two texels a byte (the low nibble first) through `pair`, each byte counted in `hist` */
++static int s_decoded_amin = -1;   /* ge_decoded_tex_amin */
++int ge_decoded_tex_amin(void) { return s_decoded_amin; }
++
++static inline void clut4_run(uint32_t *restrict dst, const uint8_t *restrict src, uint32_t texels, const uint64_t *restrict pair,
++                             uint32_t *restrict hist) {
++    for (uint32_t k = 0; k < texels / 2u; k++) {
++        const uint8_t b = src[k];
++        memcpy(dst + 2u * k, &pair[b], 8u);
++        hist[b]++;
++    }
++}
++static inline void clut8_run(uint32_t *restrict dst, const uint8_t *restrict src, uint32_t texels, const uint32_t *restrict pal,
++                             uint32_t *restrict hist) {
++    for (uint32_t k = 0; k < texels; k++) {
++        const uint8_t b = src[k];
++        dst[k] = pal[b];
++        hist[b]++;
++    }
++}
++
+ /* A CLUT4/CLUT8 level read through the host pointer: each palette entry is expanded once
+  * by clut_lookup, then every texel is its entry, at the address texel_offset gives the
+  * per-texel sampler. tex_coord leaves an in-range coordinate of a power-of-two level as it
+- * is, so the texels are the sampler's. Returns 0 when the per-texel path must run. */
++ * is, so the texels are the sampler's. Linear levels go a row at a time, swizzled ones a block row at a time
++ * (tex_swizzle_blocks); other swizzled shapes texel by texel. Returns 0 when the per-texel path must run. */
+ static int tex_decode_clut_fast(const TexLevel *t, uint32_t *out) {
+     if (!s_tex_host || (ge.tex_fmt != 4u && ge.tex_fmt != 5u) || s_stat_on > 0) return 0;
+     if (t->w <= 0 || t->h <= 0 || t->w > 512 || t->h > 512 ||
+@@ -2181,6 +2302,59 @@ static int tex_decode_clut_fast(const TexLevel *t, uint32_t *out) {
+     const uint32_t stride = t->bufw ? t->bufw : (uint32_t)t->w;
+     const uint32_t bits = ge.tex_fmt == 5u ? 8u : 4u;
+     unsigned long nonzero = 0;
++    const uint32_t w = (uint32_t)t->w, h = (uint32_t)t->h;
++    if (!ge.tex_swizzle || tex_swizzle_blocks(t, bits, stride)) {
++        const uint8_t *base = s_tex_host + (t->addr - s_tex_host_addr);
++        uint32_t hist[256];
++        memset(hist, 0, sizeof hist);
++        uint64_t pair[256];
++        if (bits == 4u)
++            for (uint32_t b = 0; b < 256u; b++) pair[b] = (uint64_t)pal[b & 15u] | ((uint64_t)pal[b >> 4] << 32);
++        if (!ge.tex_swizzle) {
++            const uint32_t row_bytes = ge_tex_row_bytes(stride, bits);
++            for (uint32_t v = 0; v < h; v++) {
++                const uint8_t *src = base + (size_t)v * row_bytes;
++                uint32_t *dst = out + (size_t)v * w;
++                if (bits == 8u) clut8_run(dst, src, w, pal, hist);
++                else {
++                    clut4_run(dst, src, w, pair, hist);
++                    if (w & 1u) {   /* a one-texel level: the low nibble alone */
++                        const uint32_t idx = src[w / 2u] & 0xFu;
++                        dst[w - 1u] = pal[idx];
++                        nonzero += lit[idx];
++                    }
++                }
++            }
++        } else {
++            const uint32_t per = 128u / bits, cols = w * bits / 128u;
++            const size_t band = (size_t)stride * bits;   /* bytes: 8 rows of pitch * bits / 8 */
++            for (uint32_t br = 0; br < h / 8u; br++)
++                for (uint32_t bc = 0; bc < cols; bc++) {
++                    const uint8_t *blk = base + (size_t)br * band + (size_t)bc * 128u;
++                    uint32_t *dst = out + (size_t)br * 8u * w + (size_t)bc * per;
++                    for (uint32_t r = 0; r < 8u; r++, blk += 16, dst += w) {
++                        if (bits == 8u) clut8_run(dst, blk, per, pal, hist);
++                        else clut4_run(dst, blk, per, pair, hist);
++                    }
++                }
++        }
++        uint32_t amin = 255u;
++        for (uint32_t b = 0; b < 256u; b++)
++            if (hist[b]) {
++                nonzero += (unsigned long)hist[b] * (bits == 8u ? lit[b] : (unsigned)lit[b & 15u] + lit[b >> 4]);
++                const uint32_t a = bits == 8u ? pal[b] >> 24 : ((pal[b & 15u] >> 24) < (pal[b >> 4] >> 24) ? pal[b & 15u] >> 24 : pal[b >> 4] >> 24);
++                if (a < amin) amin = a;
++            }
++        if (!ge.tex_swizzle && bits == 4u && (w & 1u))   /* a one-texel row: its low nibble, counted above as nonzero */
++            for (uint32_t v = 0; v < h; v++) {
++                const uint32_t a = out[(size_t)v * w + w - 1u] >> 24;
++                if (a < amin) amin = a;
++            }
++        s_decoded_amin = (int)amin;
++        g_tex_samples += (unsigned long)w * (unsigned long)h;
++        g_tex_nonzero += nonzero;
++        return 1;
++    }
+     for (uint32_t v = 0; v < (uint32_t)t->h; v++) {
+         uint32_t *row = out + v * (uint32_t)t->w;
+         for (uint32_t u = 0; u < (uint32_t)t->w; u++) {
+@@ -2454,7 +2628,33 @@ int ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height, uint3
+  * Linear (non-swizzled) direct-color formats take a row-wise fast path with the same
+  * unpack_color expansion — render-to-texture sources are re-decoded every frame and the
+  * per-texel sample_tex call (wrap + swizzle offset math) dominates otherwise. */
++/* A swizzled direct-colour level (formats 0-3) through the host pointer a block row at a time (tex_swizzle_blocks), each run
++ * of texels as ge_direct_row converts a linear row: the sampler's texels (unpack_color's). Returns 0 when the per-texel path
++ * must run. */
++static int tex_decode_direct_swizzled(const TexLevel *t, uint32_t *out) {
++    if (!s_tex_host || !ge.tex_swizzle || ge.tex_fmt > 3u || s_stat_on > 0) return 0;
++    if (t->w <= 0 || t->h <= 0 || t->w > 512 || t->h > 512) return 0;
++    const uint32_t bits = ge.tex_fmt == 3u ? 32u : 16u;
++    const uint32_t stride = t->bufw ? t->bufw : (uint32_t)t->w;
++    if (!tex_swizzle_blocks(t, bits, stride)) return 0;
++    const uint32_t w = (uint32_t)t->w, h = (uint32_t)t->h, per = 128u / bits, cols = w * bits / 128u;
++    const size_t band = (size_t)stride * bits;
++    const uint8_t *base = s_tex_host + (t->addr - s_tex_host_addr);
++    for (uint32_t br = 0; br < h / 8u; br++)
++        for (uint32_t bc = 0; bc < cols; bc++) {
++            const uint8_t *blk = base + (size_t)br * band + (size_t)bc * 128u;
++            uint32_t *dst = out + (size_t)br * 8u * w + (size_t)bc * per;
++            for (uint32_t r = 0; r < 8u; r++, blk += 16, dst += w) ge_direct_row(dst, blk, (int)per, ge.tex_fmt);
++        }
++    unsigned long nonzero = 0;
++    for (size_t i = 0; i < (size_t)w * h; i++) nonzero += (out[i] & 0xFFFFFFu) != 0;
++    g_tex_samples += (unsigned long)w * (unsigned long)h;
++    g_tex_nonzero += nonzero;
++    return 1;
++}
++
+ void ge_decode_tex_rgba(uint32_t *out) {
++    s_decoded_amin = -1;
+     if (!ge.tex_swizzle && ge.tex_fmt <= 3) {
+         uint32_t bpp = ge.tex_fmt == 3 ? 4u : 2u;
+         /* Rows are whole 16-byte lines, as the sampler reads them (ge_tex_row_bytes). */
+@@ -2497,7 +2697,7 @@ void ge_decode_tex_rgba(uint32_t *out) {
+     }
+     TexLevel level0 = tex_level(0u);
+     tex_decode_host_begin(&level0);
+-    if (tex_decode_clut_fast(&level0, out)) { tex_decode_host_end(); return; }
++    if (tex_decode_clut_fast(&level0, out) || tex_decode_direct_swizzled(&level0, out)) { tex_decode_host_end(); return; }
+     for (int v = 0; v < ge.tex_h; v++)
+         for (int u = 0; u < ge.tex_w; u++) {
+             int r, g, b, a;
+@@ -2511,9 +2711,10 @@ void ge_decode_tex_rgba(uint32_t *out) {
+ /* GPU backend mip decode (#1373): one level through the per-level sampler path the
+  * software rasterizer uses (sample_level_f), so format, swizzle and CLUT match level 0. */
+ void ge_decode_tex_level_rgba(uint32_t level, uint32_t *out) {
++    s_decoded_amin = -1;
+     TexLevel t = tex_level(level);
+     tex_decode_host_begin(&t);
+-    if (tex_decode_clut_fast(&t, out)) { tex_decode_host_end(); return; }
++    if (tex_decode_clut_fast(&t, out) || tex_decode_direct_swizzled(&t, out)) { tex_decode_host_end(); return; }
+     for (int v = 0; v < t.h; v++)
+         for (int u = 0; u < t.w; u++) {
+             int r, g, b, a;
+@@ -4431,6 +4632,16 @@ static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
   * above 0x100 (every vertex is tested here).  Whether BOUNDINGBOX advances VADDR/IADDR as PRIM does is also unmeasured;
   * it leaves them unchanged. */
  #define GE_BBOX_GUARD_PX 1.0f
@@ -204,7 +361,7 @@ index daf2aead..7813fadb 100644
  static int ge_bounding_box_visible(uint32_t count) {
      VFmt vf;
      decode_vtype(ge.vtype, &vf);
-@@ -4452,6 +4553,11 @@ static int ge_bounding_box_visible(uint32_t count) {
+@@ -4452,6 +4663,11 @@ static int ge_bounding_box_visible(uint32_t count) {
      float right = (float)ge.scis_x2 + 1.0f + GE_BBOX_GUARD_PX;
      float top = (float)ge.scis_y1 - GE_BBOX_GUARD_PX;
      float bottom = (float)ge.scis_y2 + 1.0f + GE_BBOX_GUARD_PX;
@@ -216,7 +373,7 @@ index daf2aead..7813fadb 100644
      unsigned beyond_all = 0xFu;   /* edges every vertex so far lies beyond */
      for (uint32_t i = 0; i < count && beyond_all; i++) {
          uint32_t vi = idxfmt ? index_value(ge.iaddr, idxfmt, (int)i) : i;
-@@ -5130,6 +5236,10 @@ static void ge_note_mip_draw(void) {
+@@ -5130,6 +5346,10 @@ static void ge_note_mip_draw(void) {
              (int)(ge.tex_lod_bias * 16.0f));
  }
  
@@ -227,7 +384,7 @@ index daf2aead..7813fadb 100644
  static void draw_patch(uint32_t op,int spline){
      int nu=(int)(op&255),nv=(int)((op>>8)&255);
      VFmt vf;decode_vtype(ge.vtype,&vf);int idxfmt=(int)((ge.vtype>>11)&3),count=nu*nv;
-@@ -5147,6 +5257,11 @@ static void draw_patch(uint32_t op,int spline){
+@@ -5147,6 +5367,11 @@ static void draw_patch(uint32_t op,int spline){
          if(tv>1)tv--;
      }
      int prim=(int)(ge.patch_primitive&3),typeu=(int)((op>>16)&3),typev=(int)((op>>18)&3);
@@ -239,7 +396,7 @@ index daf2aead..7813fadb 100644
      for(int py=0;py<pv;py++)for(int px=0;px<pu;px++){
          int base=(spline?py:py*3)*nu+(spline?px:px*3);
          for(int y=0;y<tv;y++)for(int x=0;x<tu;x++){
-@@ -5192,7 +5307,11 @@ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset
+@@ -5192,7 +5417,11 @@ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset
  static int tnl_enabled(void) {
      if (s_tnl_on < 0) {
          const char *on = getenv("SR_GPU_TNL");
@@ -251,7 +408,7 @@ index daf2aead..7813fadb 100644
      }
      return s_tnl_on;
  }
-@@ -5201,6 +5320,10 @@ static int tnl_enabled(void) {
+@@ -5201,6 +5430,10 @@ static int tnl_enabled(void) {
   * shader forms from these inputs can overflow or become subnormal (a GPU may flush a subnormal
   * to zero where the host keeps it). */
  static int tnl_num_ok(float f) {
@@ -262,7 +419,7 @@ index daf2aead..7813fadb 100644
      if (f == 0.0f) return 1;
      float a = fabsf(f);
      return a >= 0x1p-40f && a <= 0x1p40f;
-@@ -5214,9 +5337,17 @@ static int tnl_nums_ok(const float *f, int n) {
+@@ -5214,9 +5447,17 @@ static int tnl_nums_ok(const float *f, int n) {
  
  /* State that changes nothing per vertex: the parts of the PRIM's state the shader supports. */
  static int tnl_state_ok(int type, const VFmt *vf) {
@@ -280,7 +437,7 @@ index daf2aead..7813fadb 100644
      if (!tnl_nums_ok(ge.world, 12) || !tnl_nums_ok(ge.view, 12) || !tnl_nums_ok(ge.proj, 16))
          return 0;
      if (vf->w_n && !tnl_nums_ok(ge.bone, 12 * vf->w_n)) return 0;
-@@ -5234,8 +5365,10 @@ static int tnl_state_ok(int type, const VFmt *vf) {
+@@ -5234,8 +5475,10 @@ static int tnl_state_ok(int type, const VFmt *vf) {
          for (int i = 0; i < GE_TNL_LIGHTS; i++) {
              if (!ge.light_on[i]) continue;
              int comp = (int)(ge.light_type[i] & 3u);
@@ -291,7 +448,7 @@ index daf2aead..7813fadb 100644
              if (!tnl_nums_ok(ge.light_pos[i], 3) || !tnl_nums_ok(ge.light_att[i], 3)) return 0;
          }
      }
-@@ -5246,6 +5379,66 @@ static int tnl_state_ok(int type, const VFmt *vf) {
+@@ -5246,6 +5489,66 @@ static int tnl_state_ok(int type, const VFmt *vf) {
   * (skinned when the format has weights). Every tested quantity is affine in the position or a
   * ratio of affine ones with cw > 0, so its extremes over the box are at corners; the margins
   * are far wider than float rounding. */
@@ -358,7 +515,7 @@ index daf2aead..7813fadb 100644
  static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4]) {
      const double vxs = decode_float24(ge.viewport_raw[0]), vys = decode_float24(ge.viewport_raw[1]);
      const double vzs = decode_float24(ge.viewport_raw[2]), vxc = decode_float24(ge.viewport_raw[3]);
-@@ -5282,6 +5475,7 @@ static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4])
+@@ -5282,6 +5585,7 @@ static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4])
      box[2] = (float)(bx1 + 1.0); box[3] = (float)(by1 + 1.0);
      return 1;
  }
@@ -366,7 +523,7 @@ index daf2aead..7813fadb 100644
  
  static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
      if (need <= *cap) return 1;
-@@ -5298,6 +5492,16 @@ static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
+@@ -5298,6 +5602,16 @@ static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
   * transform_model_vtx_clip and light_vertex derive it. */
  static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      memset(p, 0, sizeof(*p));
@@ -383,7 +540,7 @@ index daf2aead..7813fadb 100644
      memcpy(p->world, ge.world, sizeof(p->world));
      memcpy(p->view, ge.view, sizeof(p->view));
      memcpy(p->proj, ge.proj, sizeof(p->proj));
-@@ -5305,6 +5509,8 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5305,6 +5619,8 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      for (int i = 0; i < 6; i++) p->vp[i] = decode_float24(ge.viewport_raw[i]);
      p->off[0] = (float)(ge.offsetx & 0xFFFF) / 16.0f;
      p->off[1] = (float)(ge.offsety & 0xFFFF) / 16.0f;
@@ -392,7 +549,7 @@ index daf2aead..7813fadb 100644
      p->tex[0] = ge.tex_scale_u; p->tex[1] = ge.tex_scale_v;
      p->tex[2] = ge.tex_off_u;   p->tex[3] = ge.tex_off_v;
      p->tex[4] = (float)ge.tex_w; p->tex[5] = (float)ge.tex_h;
-@@ -5357,6 +5563,391 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5357,6 +5673,391 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      }
  }
  
@@ -784,7 +941,7 @@ index daf2aead..7813fadb 100644
  /* Offer the PRIM to the backend. Returns 1 when the backend drew it (or, as raster_tri would
   * for every triangle, the depth surface could not be prepared), 0 to run the CPU path. */
  static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, uint32_t ibase,
-@@ -5370,23 +5961,144 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5370,23 +6071,144 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
          s_tnl_cpu++;
          return 0;
      }
@@ -937,7 +1094,7 @@ index daf2aead..7813fadb 100644
          if (vf->w_n) read_weights(a, vf, o->w);
          vtx_linear_end();
          float pos[3] = { o->x, o->y, o->z }, nrm[3] = { o->nx, o->ny, o->nz };
-@@ -5427,7 +6139,34 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5427,7 +6249,34 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
          memcpy(hi, shi, sizeof(hi));
      }
      float box[4];
@@ -972,7 +1129,7 @@ index daf2aead..7813fadb 100644
      /* The triangles, in the order draw_prim submits them. */
      uint32_t n = 0;
      for (int i = 2; i < count; i++) {
-@@ -5439,16 +6178,42 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5439,16 +6288,42 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
              int flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? (i & 1) : 0);
              if (flip) { int t = i0; i0 = i1; i1 = t; }
          }
@@ -1020,7 +1177,7 @@ index daf2aead..7813fadb 100644
      uint64_t profile_started = ge_cpu_profile_begin();
      int taken = s_gpu->tnl_prim(&prim);
      ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
-@@ -5457,6 +6222,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5457,6 +6332,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
      s_stat.gpuprim += n / 3u;
      return 1;
  }
@@ -1028,7 +1185,7 @@ index daf2aead..7813fadb 100644
  
  /* When an entire 3D primitive lands behind the near plane (all clip-w <= NEAR_W), dump the raw
   * model-space position, the resulting w's, and the full matrix state -- distinguishes "camera
-@@ -6151,7 +6917,17 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6151,7 +7027,17 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
      int type = (op >> 16) & 7;
      int count = op & 0xFFFF;
      draw_prim_note_profile(type, count);
@@ -1047,7 +1204,7 @@ index daf2aead..7813fadb 100644
      primitive_profile_note_draw(type, count, &vf);
      draw_prim_count_list(type, count, &vf);
  #ifdef SR_GE_FRONTEND_PROFILE
-@@ -6201,7 +6977,16 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6201,7 +7087,16 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
       * those reads out of the sparse event population. */
      s_primitive_profile_counting = 0;
      primitive_profile_clear_pending();
@@ -1064,7 +1221,7 @@ index daf2aead..7813fadb 100644
  
      s_primitive_profile_counting = s_primitive_profile;
      if (type == 0) {           /* points */
-@@ -6257,6 +7042,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6257,6 +7152,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = (flags & GE_IMM_FOG) != 0u;
      ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
      ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
@@ -1074,7 +1231,7 @@ index daf2aead..7813fadb 100644
      ge_note_mip_draw();
  
      if (type == 0) {
-@@ -6280,6 +7068,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6280,6 +7178,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = old_fog;
      ge.dither_enable = old_dither;
      ge.shade_gouraud = old_gouraud;
@@ -1084,7 +1241,7 @@ index daf2aead..7813fadb 100644
      g_frame_prims++;
      if (type == 6) g_ge_list_through_sprites++;
  }
-@@ -6450,7 +7241,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
+@@ -6450,7 +7351,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
      return next;
  }
  
@@ -1094,7 +1251,7 @@ index daf2aead..7813fadb 100644
      uint64_t perf_started = sr_perf_now_ns();
      if (!resume) s_ge_finish_id = 0u;   /* a new list has run no FINISH yet */
      ge_cpu_profile_configure();
-@@ -6911,6 +7704,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
+@@ -6911,6 +7814,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
               * the hardware (PPSSPP TextureCacheCommon::LoadClut). */
              uint32_t bytes = (data & 0x3F) * 32;
              if (bytes > sizeof(ge.clutram)) bytes = sizeof(ge.clutram);
@@ -1102,7 +1259,7 @@ index daf2aead..7813fadb 100644
              ge_clut_note_load(bytes);
              if (!sr_guest_span_readable(ge.clut_addr, bytes)) {
                  fprintf(stderr, "GE_LOADCLUT: invalid source span addr=0x%08" PRIx32 " bytes=%" PRIu32 "\n",
-@@ -7209,15 +8003,100 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7209,15 +8113,100 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
              return addr;
          }
          uint32_t op=MEM_R32(addr);
@@ -1204,7 +1361,7 @@ index daf2aead..7813fadb 100644
          switch (cmd) {
              case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
              /* Immediate-mode vertex registers. Only VAP submits; the other nine
-@@ -7558,3 +8437,798 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
+@@ -7558,3 +8547,851 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
      return !ge_vram_cli_bad_read;
  }
  #endif /* SR_GE_VRAM_DECODER_CLI */
@@ -1281,7 +1438,7 @@ index daf2aead..7813fadb 100644
 +static pthread_mutex_t s_split_m = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_cond_t s_split_work = PTHREAD_COND_INITIALIZER, s_split_progress = PTHREAD_COND_INITIALIZER;
 +static pthread_t s_back_thread;
-+static int s_split_quit, s_split_timing;
++static int s_split_quit, s_split_timing, s_split_kinds;   /* s_split_kinds: (dev) DSP_LONGFRAME=1 with DSP_HLETIME=1 */
 +static uint32_t s_sent_serial, s_sent_run, s_sent_clut, s_sent_clut_x;   /* the front: what the back has */
 +static int s_sent_any;
 +static GeState s_shadow;   /* the front: the state copy the back has */
@@ -1897,11 +2054,40 @@ index daf2aead..7813fadb 100644
 +}
 +
 +void brick_affinity(int core) __attribute__((weak));
++extern int gegpu_dev_block_timing __attribute__((weak));
++extern uint64_t gegpu_dev_block_ns[7] __attribute__((weak));
++extern uint32_t gegpu_dev_block_n[7] __attribute__((weak));
++/* (dev, DSP_HLETIME=1 DSP_LONGFRAME=1) a frame of work over 25 ms: where its time went, by command kind, and how much of it the renderer was
++ * blocked (fence waits, submit drains, the queue lock, submits) */
++static void split_long_frame(uint64_t frame_ns, const uint64_t kind_ns[K_ROOM + 1], const uint32_t kind_n[K_ROOM + 1],
++                             uint64_t one_ns, int one_kind) {
++    static const char *const names[K_ROOM + 1] = { "wrap", "state", "clut", "params", "tri", "sprite", "line", "point", "tnl",
++        "flush", "dirty", "xfer", "capture", "wing tri", "wing sprite", "post", "tnlr", "room" };
++    char by[512];
++    int o = 0;
++    for (int k = 0; k <= K_ROOM; k++)
++        if (kind_ns[k] >= 500000u && o < (int)sizeof by - 48)
++            o += snprintf(by + o, sizeof by - (size_t)o, " %s %.1f ms (%u)", names[k], (double)kind_ns[k] * 1e-6, kind_n[k]);
++    uint64_t blk[7] = { 0 };
++    uint32_t bn[7] = { 0 };
++    if (&gegpu_dev_block_ns != NULL) memcpy(blk, gegpu_dev_block_ns, sizeof blk);
++    if (&gegpu_dev_block_n != NULL) memcpy(bn, gegpu_dev_block_n, sizeof bn);
++    fprintf(stderr, "ge renderer: a frame of work of %.1f ms:%s; the longest single command %.1f ms (%s); blocked: fence waits %.1f (%u), "
++            "submit drains %.1f (%u), the queue lock %.1f, submits %.1f (%u); textures: made %.1f (%u), decoded and uploaded %.1f (%u), "
++            "batches submitted first %.1f (%u) ms\n", (double)frame_ns * 1e-6, by, (double)one_ns * 1e-6, names[one_kind],
++            (double)blk[0] * 1e-6, bn[0], (double)blk[1] * 1e-6, bn[1], (double)blk[2] * 1e-6, (double)blk[3] * 1e-6, bn[3],
++            (double)blk[4] * 1e-6, bn[4], (double)blk[5] * 1e-6, bn[5], (double)blk[6] * 1e-6, bn[6]);
++}
++
 +static void *split_back(void *arg) {
 +    (void)arg;
 +    t_ge = &s_back_state;
 +    if (brick_affinity) brick_affinity(3);   /* the renderer on core 3 (runtime/brick/affinity.c) */
 +    uint32_t head = atomic_load(&s_rhead);
++    uint64_t kind_ns[K_ROOM + 1] = { 0 }, one_ns = 0;
++    uint32_t kind_n[K_ROOM + 1] = { 0 };
++    int one_kind = 0;
++    if (s_split_kinds && &gegpu_dev_block_timing != NULL) gegpu_dev_block_timing = 1;
 +    for (;;) {
 +        uint32_t tail = atomic_load_explicit(&s_rtail, memory_order_acquire);
 +        for (int i = 0; head == tail && i < 4000; i++) {
@@ -1925,14 +2111,37 @@ index daf2aead..7813fadb 100644
 +            /* the front wrote these lines on its own core: asked for ahead of their use */
 +            __builtin_prefetch(s_ring + (head + 256u) % SPLIT_RING);
 +            __builtin_prefetch(s_ring + (head + 320u) % SPLIT_RING);
-+            split_run(h);
-+            if (s_split_timing && h->kind == K_POST && ((const SplitPost *)(h + 1))->frame_end) {
-+                const uint64_t t = split_now();
-+                s_back_busy += t - t0;
-+                s_back_frame += t - t0;
-+                t0 = t;
-+                if (s_back_frame > s_back_longest) s_back_longest = s_back_frame;
-+                s_back_frame = 0;
++            if (__builtin_expect(s_split_kinds, 0)) {
++                const uint64_t r0 = split_now();
++                split_run(h);
++                const uint64_t r1 = split_now(), d = r1 - r0;
++                const int k = h->kind <= K_ROOM ? h->kind : K_ROOM;
++                kind_ns[k] += d;
++                kind_n[k]++;
++                if (d > one_ns) { one_ns = d; one_kind = k; }
++                if (h->kind == K_POST && ((const SplitPost *)(h + 1))->frame_end) {
++                    s_back_busy += r1 - t0;
++                    s_back_frame += r1 - t0;
++                    t0 = r1;
++                    if (s_back_frame > s_back_longest) s_back_longest = s_back_frame;
++                    if (s_back_frame > 25000000u) split_long_frame(s_back_frame, kind_ns, kind_n, one_ns, one_kind);
++                    s_back_frame = 0;
++                    memset(kind_ns, 0, sizeof kind_ns);
++                    memset(kind_n, 0, sizeof kind_n);
++                    one_ns = 0;
++                    if (&gegpu_dev_block_ns != NULL) memset(gegpu_dev_block_ns, 0, sizeof gegpu_dev_block_ns);
++                    if (&gegpu_dev_block_n != NULL) memset(gegpu_dev_block_n, 0, sizeof gegpu_dev_block_n);
++                }
++            } else {
++                split_run(h);
++                if (s_split_timing && h->kind == K_POST && ((const SplitPost *)(h + 1))->frame_end) {
++                    const uint64_t t = split_now();
++                    s_back_busy += t - t0;
++                    s_back_frame += t - t0;
++                    t0 = t;
++                    if (s_back_frame > s_back_longest) s_back_longest = s_back_frame;
++                    s_back_frame = 0;
++                }
 +            }
 +            head += h->bytes;
 +            if (head == tail) tail = atomic_load_explicit(&s_rtail, memory_order_acquire);
@@ -1977,6 +2186,7 @@ index daf2aead..7813fadb 100644
 +    }
 +    const char *tm = getenv("DSP_HLETIME");
 +    s_split_timing = tm && tm[0] == '1';
++    {   const char *lf = getenv("DSP_LONGFRAME"); s_split_kinds = s_split_timing && lf && lf[0] == '1'; }
 +    split_blocks_init();
 +    s_real = h;
 +    s_back_state = ge_live;
