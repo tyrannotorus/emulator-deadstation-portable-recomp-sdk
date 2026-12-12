@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.h b/src/rt/recomp.h
-index 5ec189af..a91bbfe3 100644
+index 5ec189af..c12e2068 100644
 --- a/src/rt/recomp.h
 +++ b/src/rt/recomp.h
 @@ -269,6 +269,27 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
@@ -432,7 +432,7 @@ index 5ec189af..a91bbfe3 100644
   * when there is no such call. */
  int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc);
  
-+/* After a direct call to a leaf (tools/leaf_calls.py: no record, no capture): the fatal flow its record's end would have seen */
++/* After a direct call to a leaf (tools/native_calls.py: no record, no capture): the fatal flow its record's end would have seen */
 +static inline int sr_flow_fatal(const CpuState *s) {
 +    return __builtin_expect(s->flow_kind == SR_FLOW_FATAL, 0);
 +}
@@ -440,7 +440,7 @@ index 5ec189af..a91bbfe3 100644
  /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path
   * inline: one target store per return, with the linked-call comparison at the
   * boundary after the native body returns. A return address of 0 is a null code pointer
-@@ -1769,12 +2004,21 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
+@@ -1769,12 +2004,36 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
  #define SR_TAIL_DRAIN(s) do { \
      if (__builtin_expect(sr_tail_transfer.pending != 0u, 0)) sr_tail_drain(s); \
  } while (0)
@@ -452,6 +452,21 @@ index 5ec189af..a91bbfe3 100644
 +        RL \
 +    } \
 +} while (0)
++/* A static tail transfer (tools/native_calls.py). When the body hands on no guest frame ($sp back at its entry value, as a
++ * compiled tail call leaves it) the nested model's returns end at that same $sp: a native tail call (no host stack growth,
++ * nothing recorded or drained; the target returns to this body's caller, its exception flow with it). Otherwise the recorded
++ * transfer the caller drains, which restores the frame handed on. */
++#ifndef SR_VERIFY
++#define SR_TAIL_CALL(s, target, fn, sp_entry) do { \
++    if (__builtin_expect((s)->r[29] == (sp_entry), 1)) { __attribute__((musttail)) return fn(s); } \
++    sr_tail_record((s), (target), (fn), (sp_entry), 1u); \
++    return; \
++} while (0)
++#else
++#define SR_TAIL_CALL(s, target, fn, sp_entry) do { sr_tail_record((s), (target), (fn), (sp_entry), 1u); return; } while (0)
++#endif
++/* The same for a function whose registers are C locals (tools/promote_registers.py): WB stores the dirty ones first */
++#define SR_TAIL_CALL_SYNC(s, target, fn, sp_entry, WB) do { WB SR_TAIL_CALL(s, target, fn, sp_entry); } while (0)
  /* Invoke a native body and complete its tail chain (runtime direct calls). */
  static inline void sr_call_body(RecompFn fn, CpuState *s) {
 -    if (sr_aot_return_boundary_begin(s, 0u, s->pc, 0u)) return;
@@ -464,7 +479,7 @@ index 5ec189af..a91bbfe3 100644
  }
  /* A recorded transfer must never survive to a yield, syscall or new dispatch. */
  static inline void sr_tail_assert_empty(const char *where) {
-@@ -2255,6 +2499,33 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2255,6 +2514,33 @@ uint64_t sr_profile_test_lookup_drops(void);
  #define SR_VERIFY_NOTE_YIELD() ((void)0)
  #endif
  
@@ -498,7 +513,7 @@ index 5ec189af..a91bbfe3 100644
  #define SR_YIELD(s, target_pc) do { \
      if (__builtin_expect(g_prof_enabled, 0)) { \
          sr_profile_block(target_pc); \
-@@ -2267,6 +2538,7 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2267,6 +2553,7 @@ uint64_t sr_profile_test_lookup_drops(void);
          } \
      } \
  } while (0)

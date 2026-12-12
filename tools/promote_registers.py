@@ -12,7 +12,11 @@ compiler keeps them in host registers) and keeps CpuState in step only where som
   - at a return and at the function's end: the dirty locals are stored;
   - at a timeslice yield, a linked call's return-boundary end and a tail drain: both, only on their slow paths (SR_YIELD_SYNC,
     sr_aot_return_boundary_end_sync, SR_TAIL_DRAIN_SYNC in recomp.h): their plain case touches no register;
-  - before a linked call's return-boundary begin: the store only (it reads $sp and changes no register).
+  - before a linked call's return-boundary begin: the store only (it reads $sp and changes no register);
+  - before a static tail transfer (SR_TAIL_CALL, tools/native_calls.py): the store only, and nothing after it runs;
+  - around a call to a leaf (load_leaves: tools/native_calls.py's leaf_registers.txt): only the dirty locals of registers the
+    leaf reads or writes are stored, and only the ones it writes loaded again; the others stay in their locals (a leaf makes
+    no call and no syscall: across its yields its thread's registers come back as they were).
 
 A function that hands `s` to anything this pass doesn't know, or yields from inside a `for`, is left as it was (and counted). The
 instruction trace hooks (sr_begin/sr_end, compiled out in a release build) are removed.
@@ -33,6 +37,8 @@ SLOW_SYNC = {"sr_aot_return_boundary_end": "sr_aot_return_boundary_end_sync", "S
 NO_SYNC = {"sr_vread", "sr_vwrite", "SR_AOT_RETURN_CAPTURE", "SR_CODE_POINTER", "sr_tail_record", "sr_begin", "sr_end",
            "sr_flow_fatal"}
 YIELD = "SR_YIELD"
+# a static tail transfer: the dirty registers stored, then the body is left (SR_TAIL_CALL_SYNC)
+TAIL = "SR_TAIL_CALL"
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "__typeof__", "__builtin_expect"}
 
 TOKEN = re.compile(r'\s+|/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|'
@@ -44,7 +50,22 @@ FUNC = re.compile(r'^void ([fr]_[0-9a-f]+)\(CpuState \*s\) \{\n', re.M)
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 SCALARS = {"hi": 64, "lo": 65, "fpcond": 66, "fcr31": 67}
 
-STATS = {"functions": 0, "promoted": 0, "kept": 0, "syncs": 0, "yields": 0, "returns": 0}
+# leaf name -> (registers read, registers written), the masks of tools/native_calls.py (load_leaves)
+LEAVES = {}
+
+
+def load_leaves(path):
+    """The leaves' register masks (GEN_DIR/leaf_registers.txt); returns how many"""
+    LEAVES.clear()
+    for line in open(path):
+        if line.startswith('#'):
+            continue
+        name, read, written = line.split()
+        LEAVES[name] = (int(read, 16), int(written, 16))
+    return len(LEAVES)
+
+
+STATS = {"functions": 0, "promoted": 0, "kept": 0, "syncs": 0, "yields": 0, "returns": 0, "leaf_calls": 0}
 UNKNOWN = {}
 REASONS = {}
 
@@ -156,6 +177,10 @@ def promote_body(body):
             continue
         if name == YIELD:
             calls[k] = "yield"
+        elif name == TAIL:
+            calls[k] = "tail"
+        elif name in LEAVES:
+            calls[k] = "leaf"
         elif name in SLOW_SYNC:
             calls[k] = "slow"
         elif name in SYNC_STORE:
@@ -200,7 +225,14 @@ def promote_body(body):
                 close = match[k + 1]
                 d = expr(k + 2, close, d)
                 sites[k] = d or 0
-                if calls[k] not in ("yield", "slow") and not conditional and d is not None:
+                if calls[k] == "leaf":
+                    if not conditional and d is not None:
+                        d &= ~(LEAVES[t[k]][0] | LEAVES[t[k]][1])
+                elif calls[k] == "tail":
+                    if conditional:
+                        raise Keep("a tail transfer inside an expression")
+                    d = None  # the body is left
+                elif calls[k] not in ("yield", "slow") and not conditional and d is not None:
                     d = 0
                 k = close + 1
                 continue
@@ -295,6 +327,16 @@ def promote_body(body):
             out[sig[k]] = "SR_YIELD_SYNC"
             out[close] = f", {wb}, {reload})"
             STATS["yields"] += 1
+        elif kind == "leaf":
+            read, written = LEAVES[t[k]]
+            out[sig[k]] = "({ " + store(sites.get(k, 0) & (read | written)) + out[sig[k]]
+            out[close] = ")" + "; " + load(used & written) + "})"
+            STATS["syncs"] += 1
+            STATS["leaf_calls"] += 1
+        elif kind == "tail":
+            out[sig[k]] = "SR_TAIL_CALL_SYNC"
+            out[close] = f", {wb})"
+            STATS["syncs"] += 1
         elif kind == "slow":
             out[sig[k]] = SLOW_SYNC[t[k]]
             out[close] = f", {wb}, {reload})"

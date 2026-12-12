@@ -44,8 +44,8 @@ The translator and the runtime's base are [Nakagawa Recomp](https://github.com/J
 - `runtime/`: the SDK's own runtime parts: HLE handlers Nakagawa hasn't got (`hle_sdk.c`), the GE worker, the game image builder,
   and the handheld's backend (`brick/`: Vulkan presenter, panel, ALSA sound, pad, the link to Deadstation Portable).
 - `tools/`: `prepare-game.sh` (a disc to translated C), `translate-game.sh` (the translation again; `--if-stale`: only when the
-  translator changed, which a module's build runs), `leaf_calls.py` (the translator's last step: direct calls to leaf functions
-  without a return-boundary record), `promote_registers.py` (guest registers into C locals), `chdcd2iso.c` (a CD-type CHD of a
+  translator changed, which a module's build runs), `native_calls.py` (the translator's last step: direct calls to leaf functions
+  without a return-boundary record, static tail transfers as native tail calls), `promote_registers.py` (guest registers into C locals), `chdcd2iso.c` (a CD-type CHD of a
   PSP disc back to its ISO), `chdsha1.c`, `psp_iso.py`, `toolchain/tg5040.cmake`.
 
 ### A module's hooks (all optional, weak)
