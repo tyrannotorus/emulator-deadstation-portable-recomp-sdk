@@ -45,12 +45,14 @@ CALL = re.compile(r'\{ SrAotReturnBoundary _nk_rb; if \(sr_aot_return_boundary_b
 TAIL = re.compile(r'sr_tail_record\(s, (0x[0-9a-f]+u), ([fr]_[0-9a-f]{8}(?:_cap)?), _sp_entry, 1u\); return;')
 OTHER_FUNCTION = re.compile(r'\b[fr]_[0-9a-f]{8}\b')
 WRITES_RA = re.compile(r's->r\[31\]\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|s->r\[31\]\s*(?:\+\+|--)|(?:\+\+|--)\s*s->r\[31\]')
-REF = re.compile(r's->(?:(r|f|fi)\[(\d+)u?\]|(hi|lo|fpcond|fcr31)\b)')
+REF = re.compile(r's->(?:(r|f|fi|v|vi)\[(\d+)u?\]|vfpuCtrl\[([0-3])u?\](?!\d)|(hi|lo|fpcond|fcr31)\b)')
 WRITE_AFTER = re.compile(r'\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)')
 SCALARS = {'hi': 64, 'lo': 65, 'fpcond': 66, 'fcr31': 67}
-ALL_REGISTERS = (1 << 68) - 1
+# promote_registers.py's numbering: 0-31 GPR, 32-63 FPR, 64-67 hi/lo/fpcond/fcr31, 68-195 VFPU, 196-199 VFPU control 0-3
+VFPU, VFPU_CONTROL = 68, 196
+ALL_REGISTERS = (1 << 200) - 1
 # helpers a leaf hands `s` to that touch no guest register (the rest may touch any)
-PLAIN_HELPERS = {'SR_YIELD', 'SR_LOOP_YIELD', 'sr_vread', 'sr_vwrite', 'SR_CODE_POINTER', 'sr_begin', 'sr_end', 'SR_AOT_RETURN_CAPTURE'}
+PLAIN_HELPERS = {'SR_YIELD', 'SR_LOOP_YIELD', 'SR_CODE_POINTER', 'sr_begin', 'sr_end', 'SR_AOT_RETURN_CAPTURE'}
 YIELD_LINE = re.compile(r'^    SR_YIELD\(s, 0x[0-9a-f]+u\);$', re.M)
 LOOP_YIELD = re.compile(r'\bSR_YIELD\(s, (0x[0-9a-f]+u)\); goto ')
 HEADER = re.compile(r'^(void f_[0-9a-f]{8}\(CpuState \*s\) \{)\n')
@@ -70,14 +72,19 @@ def is_leaf(body):
 
 def registers(body):
     """(read, written) masks of the guest registers a leaf's body touches"""
-    if re.search(r's->(?:r|f|fi)\[(?!\d)', body) or re.search(r'&\s*s->', body):
+    if re.search(r's->(?:r|f|fi|v|vi|vfpuCtrl)\[(?!\d)', body) or re.search(r'&\s*s->', body):
         return ALL_REGISTERS, ALL_REGISTERS
     for m in re.finditer(r'\b([A-Za-z_]\w*)\(\s*s\s*[,)]', body):
         if m.group(1) not in PLAIN_HELPERS:
             return ALL_REGISTERS, ALL_REGISTERS
     read = written = 0
     for m in REF.finditer(body):
-        reg = SCALARS[m.group(3)] if m.group(3) else (int(m.group(2)) if m.group(1) == 'r' else 32 + int(m.group(2)))
+        if m.group(4):
+            reg = SCALARS[m.group(4)]
+        elif m.group(3):
+            reg = VFPU_CONTROL + int(m.group(3))
+        else:
+            reg = int(m.group(2)) + {'r': 0, 'f': 32, 'fi': 32, 'v': VFPU, 'vi': VFPU}[m.group(1)]
         read |= 1 << reg   # a write counts as a read too: stored first, in case the leaf writes it on some paths only
         if WRITE_AFTER.match(body, m.end()) or body[max(0, m.start() - 2):m.start()] in ('++', '--'):
             written |= 1 << reg
@@ -164,7 +171,7 @@ def main(gen):
         open(p, 'w').write(t)
     with open(os.path.join(gen, 'leaf_registers.txt'), 'w') as f:
         f.write('# leaf, guest registers read, written (promote_registers.py numbering: 0-31 GPR, 32-63 FPR, 64 hi, 65 lo, 66 fpcond, '
-                '67 fcr31)\n')
+                '67 fcr31, 68-195 VFPU, 196-199 VFPU control 0-3)\n')
         for name in sorted(leaves):
             f.write(f'{name} {masks[name][0]:x} {masks[name][1]:x}\n')
     computed = sum(t.count('sr_tail_record(s, _t, NULL') for t in texts.values())

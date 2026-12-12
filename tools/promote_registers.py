@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Guest registers in C locals for each translated function .
+"""Guest registers in C locals for each translated function.
 
 Nakagawa's generated C keeps the guest's state in CpuState: every instruction loads its operands from s->r[] and stores its result
 back, and since the code is built without strict aliasing, every guest store to memory makes the compiler load them all again. This
 pass gives each function its own copy of the integer registers, the FPU registers, HI, LO and the FPU condition (C locals: the
-compiler keeps them in host registers) and keeps CpuState in step only where something else can see it:
+compiler keeps them in host registers), and the VFPU's registers and its first four control registers (the source and destination
+prefixes and the condition codes; tools/vfpu_operands.py writes every VFPU access as a constant register reference first), and
+keeps CpuState in step only where something else can see it:
 
   - before a call that hands `s` to code that reads or writes the registers (another translated function, the dispatcher, a
     syscall, the call boundary, a tail drain, the VFPU interpreter): the locals written since the last such point (a may-dirty
@@ -34,7 +36,7 @@ SYNC_STORE = {"sr_aot_return_boundary_begin"}
 # calls whose plain case touches no register: the store and the load on their slow path only (the macro each becomes)
 SLOW_SYNC = {"sr_aot_return_boundary_end": "sr_aot_return_boundary_end_sync", "SR_TAIL_DRAIN": "SR_TAIL_DRAIN_SYNC"}
 # calls that take `s` but never touch the promoted state (VFPU operands, the return capture, fatal reports)
-NO_SYNC = {"sr_vread", "sr_vwrite", "SR_AOT_RETURN_CAPTURE", "SR_CODE_POINTER", "sr_tail_record", "sr_begin", "sr_end",
+NO_SYNC = {"SR_AOT_RETURN_CAPTURE", "SR_CODE_POINTER", "sr_tail_record", "sr_begin", "sr_end",
            "sr_flow_fatal"}
 YIELD = "SR_YIELD"
 LOOP_YIELD = "SR_LOOP_YIELD"   # a loop's yield (tools/native_calls.py): the same sync, SR_LOOP_YIELD_SYNC
@@ -50,6 +52,7 @@ TRACE = re.compile(r'sr_begin\(s, 0x[0-9a-f]+u, 0x[0-9a-f]+u\); ?|sr_end\(s, [^;
 FUNC = re.compile(r'^void ([fr]_[0-9a-f]+)\(CpuState \*s\) \{(?: SR_LOOP_BATCH_DECL)?\n', re.M)
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 SCALARS = {"hi": 64, "lo": 65, "fpcond": 66, "fcr31": 67}
+VFPU, VFPU_CONTROL = 68, 196   # s->v[N] / s->vi[N]: 68 + N; s->vfpuCtrl[K], K < 4: 196 + K (the rest stay in CpuState)
 
 # leaf name -> (registers read, registers written), the masks of tools/native_calls.py (load_leaves)
 LEAVES = {}
@@ -76,7 +79,11 @@ def local(reg, view=None):
         return f"_g{reg}"
     if reg < 64:
         return f"_F{reg - 32}.{view or 'i'}"
-    return "_g" + [k for k, v in SCALARS.items() if v == reg][0]
+    if reg < VFPU:
+        return "_g" + [k for k, v in SCALARS.items() if v == reg][0]
+    if reg < VFPU_CONTROL:
+        return f"_V{reg - VFPU}.{view or 'i'}"
+    return f"_vc{reg - VFPU_CONTROL}"
 
 
 def home(reg):
@@ -84,7 +91,11 @@ def home(reg):
         return f"s->r[{reg}]"
     if reg < 64:
         return f"s->fi[{reg - 32}]"
-    return "s->" + [k for k, v in SCALARS.items() if v == reg][0]
+    if reg < VFPU:
+        return "s->" + [k for k, v in SCALARS.items() if v == reg][0]
+    if reg < VFPU_CONTROL:
+        return f"s->vi[{reg - VFPU}]"
+    return f"s->vfpuCtrl[{reg - VFPU_CONTROL}]"
 
 
 def bits(mask):
@@ -140,9 +151,15 @@ def promote_body(body):
             reg = idx if f == "r" else 32 + idx
             view = None if f == "r" else ("f" if f == "f" else "i")
             length = 6
+        elif f in ("v", "vi") and t[k + 3] == "[" and t[k + 5] == "]" and t[k + 4].rstrip("uU").isdigit():
+            reg, view, length = VFPU + int(t[k + 4].rstrip("uU")), ("f" if f == "v" else "i"), 6
+        elif f == "vfpuCtrl" and t[k + 3] == "[" and t[k + 5] == "]" and t[k + 4].rstrip("uU").isdigit():
+            if int(t[k + 4].rstrip("uU")) >= 4:
+                continue
+            reg, view, length = VFPU_CONTROL + int(t[k + 4].rstrip("uU")), None, 6
         elif f in SCALARS:
             reg, view, length = SCALARS[f], None, 3
-        elif f == "r" or f == "f" or f == "fi":
+        elif f in ("r", "f", "fi", "v", "vi", "vfpuCtrl"):
             raise Keep("a register by a computed index")
         else:
             continue
@@ -362,11 +379,14 @@ def promote_body(body):
     decl = []
     gprs = [r for r in bits(used) if r < 32]
     fprs = [r - 32 for r in bits(used) if 32 <= r < 64]
-    scal = [local(r) for r in bits(used) if r >= 64]
+    vfpu = [r - VFPU for r in bits(used) if VFPU <= r < VFPU_CONTROL]
+    scal = [local(r) for r in bits(used) if 64 <= r < VFPU or r >= VFPU_CONTROL]
     if gprs or scal:
         decl.append("uint32_t " + ", ".join([f"_g{r}" for r in gprs] + scal) + ";")
     if fprs:
         decl.append("union { float f; uint32_t i; } " + ", ".join(f"_F{r}" for r in fprs) + ";")
+    if vfpu:
+        decl.append("union { float f; uint32_t i; } " + ", ".join(f"_V{r}" for r in vfpu) + ";")
     head = "    " + " ".join(decl) + " " + reload + "\n" if used else ""
     tail = "    " + store(state["end"] or 0) + "\n" if state["end"] else ""
     return head + "".join(out) + tail
