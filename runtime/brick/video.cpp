@@ -576,6 +576,19 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 	if (timed)
 		cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, i * 3 + 1);
 	const vk::ClearValue clears[2] = { vk::ClearColorValue(), vk::ClearDepthStencilValue(1.f, 0) };
+	static const bool dev_nopresent = getenv("DSP_NOPRESENT") != nullptr;   // (dev) the page not drawn: the present's GPU cost
+	if (dev_nopresent && layer == nullptr && external != nullptr)
+	{
+		cmd.end();
+		if (before)
+		{
+			const vk::CommandBuffer both[2] = { before, cmd };
+			submit(both, 2, *p.fence, (int)i);
+		}
+		else
+			submit(&cmd, 1, *p.fence, (int)i);
+		return *p.fence;
+	}
 	cmd.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *p.framebuffer, vk::Rect2D({ 0, 0 }, extent), layered ? 2u : 0u, clears),
 			vk::SubpassContents::eInline);
 	const bool whole = picture.extent.width == 0 || picture.extent.height == 0;
