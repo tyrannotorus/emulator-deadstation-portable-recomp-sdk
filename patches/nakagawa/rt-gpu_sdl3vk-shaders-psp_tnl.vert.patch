@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-index 5d24f2e6..2c2633c6 100644
+index 5d24f2e6..1e591f6a 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
 @@ -34,20 +34,42 @@
@@ -56,7 +56,7 @@ index 5d24f2e6..2c2633c6 100644
  #define P_WORLD    0
  #define P_VIEW     12
  #define P_PROJ     24
-@@ -71,17 +93,70 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
+@@ -71,17 +93,72 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
  #define P_LIGHT    175
  #define L_WORDS    18     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3] */
  
@@ -88,6 +88,13 @@ index 5d24f2e6..2c2633c6 100644
 +    if (f == 3u) return vec3(uintBitsToFloat(rb32(o)), uintBitsToFloat(rb32(o + 4u)), uintBitsToFloat(rb32(o + 8u)));
 +    if (f == 2u) return vec3(s16f(rb16(o)), s16f(rb16(o + 2u)), s16f(rb16(o + 4u))) * (1.0 / 32768.0);
 +    return vec3(s8f(rb8(o)), s8f(rb8(o + 1u)), s8f(rb8(o + 2u))) * (1.0 / 128.0);
++}
++/* weight i of a vertex's wn, read in format wf at o; 0 past wn */
++float rweight(uint o, uint wf, uint i, uint wn) {
++    if (i >= wn) return 0.0;
++    if (wf == 3u) return uintBitsToFloat(rb32(o + 4u * i));
++    if (wf == 2u) return float(rb16(o + 2u * i)) * (1.0 / 32768.0);
++    return float(rb8(o + i)) * (1.0 / 128.0);
 +}
 +/* the corner's vertex, by the record's format (ge.c's readers; unpack_color's expansions) */
 +void decode_vertex() {
@@ -121,19 +128,14 @@ index 5d24f2e6..2c2633c6 100644
 +            in_color = uvec4((c & 15u) * 17u, ((c >> 4) & 15u) * 17u, ((c >> 8) & 15u) * 17u, ((c >> 12) & 15u) * 17u);
 +        }
 +    }
-+    float w[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-+    for (uint i = 0u; i < wn && i < 8u; i++) {
-+        if (wf == 3u) w[i] = uintBitsToFloat(rb32(o + wo + 4u * i));
-+        else if (wf == 2u) w[i] = float(rb16(o + wo + 2u * i)) * (1.0 / 32768.0);
-+        else w[i] = float(rb8(o + wo + i)) * (1.0 / 128.0);
-+    }
-+    in_w0 = vec4(w[0], w[1], w[2], w[3]);
-+    in_w1 = vec4(w[4], w[5], w[6], w[7]);
++    /* each weight at its own slot (no array indexed at run time: a GPU keeps those in memory) */
++    in_w0 = vec4(rweight(o + wo, wf, 0u, wn), rweight(o + wo, wf, 1u, wn), rweight(o + wo, wf, 2u, wn), rweight(o + wo, wf, 3u, wn));
++    in_w1 = vec4(rweight(o + wo, wf, 4u, wn), rweight(o + wo, wf, 5u, wn), rweight(o + wo, wf, 6u, wn), rweight(o + wo, wf, 7u, wn));
 +}
  
  /* The significand of a nonzero float as an integer with its leading one at bit 23, and the
   * biased exponent e for which |a| = m * 2^(e - 150); a subnormal is normalised. */
-@@ -97,62 +172,13 @@ uint sig24(uint ua, out int e) {
+@@ -97,62 +174,13 @@ uint sig24(uint ua, out int e) {
   * whose quotient does not overflow: restoring division of the 24-bit significands, 24 bits
   * plus a round bit, and a sticky bit; a quotient below the normal range is shifted into the
   * subnormal range before it is rounded. */
@@ -199,7 +201,7 @@ index 5d24f2e6..2c2633c6 100644
  
  /* ge_powf (ge.c): the specular and powered-diffuse power, in the subset of C and GLSL the two
   * share. The blocks between the BEGIN and END markers are the same text as in ge.c; these
-@@ -280,110 +306,12 @@ uvec2 ge_pow_mul(uvec2 a, uvec2 b) { return ge_pow_mul_limbs(a, b); }
+@@ -280,110 +308,12 @@ uvec2 ge_pow_mul(uvec2 a, uvec2 b) { return ge_pow_mul_limbs(a, b); }
   * exact; a six-term series gives log2(1 + a). |y log2 x| is formed in 16.48 fixed point and
   * split as n + g, and 2^g = 2^(j/64) 2^d with GE_POW_E[j] and a five-term series in d. A NaN
   * x or y is returned as is, a negative x or y gives NaN, x^0 is 1 and 0^y is +0. */
@@ -315,7 +317,7 @@ index 5d24f2e6..2c2633c6 100644
  }
  /* ---- END ge_powf ---- */
  
-@@ -392,46 +320,68 @@ int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+@@ -392,55 +322,127 @@ int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
  
  /* ge.c mat43_mul: o = m[0..2] x + m[3..5] y + m[6..8] z + m[9..11], left to right. */
  vec3 mat43(int at, vec3 p) {
@@ -359,6 +361,55 @@ index 5d24f2e6..2c2633c6 100644
      return s;
  }
  
++/* one bone's share of a skinned vertex (decode_model_vtx), at record offset at: a weight of 0 adds nothing */
++void skin(int at, float w, inout vec3 p, inout vec3 n) {
++    if (w == 0.0) return;
++    vec3 t = mat43(at, in_pos);
++    p.x = p.x + t.x * w; p.y = p.y + t.y * w; p.z = p.z + t.z * w;
++    vec3 tn = mat33(at, in_nrm);
++    n.x = n.x + tn.x * w; n.y = n.y + tn.y * w; n.z = n.z + tn.z * w;
++}
++
++/* one light (light_vertex's loop body) at record offset l, a constant in each call */
++void light(int l, vec3 wp, float wnx, float wny, float wnz, float mar, float mag, float mab, float mdr, float mdg, float mdb,
++           float msr, float msg, float msb, float spec, inout float lr, inout float lg, inout float lb) {
++    if (pu(l + 0) == 0u) return;
++    float lx = pf(l + 2), ly = pf(l + 3), lz = pf(l + 4);
++    float att = 1.0;
++    if (pu(l + 1) != 0u) {   /* point or spot: from the vertex, attenuated */
++        lx = lx - wp.x; ly = ly - wp.y; lz = lz - wp.z;
++        float d2 = lx * lx + ly * ly + lz * lz;
++        float d = sqrt_rn(d2);
++        float den = pf(l + 11) + pf(l + 12) * d + pf(l + 13) * d2;
++        att = den > 0.0 ? clampf01(div_rn(1.0, den)) : 1.0;
++        if (d > 0.0) { lx = div_rn(lx, d); ly = div_rn(ly, d); lz = div_rn(lz, d); }
++    }
++    uint comp = pu(l + 14);
++    float ndl = wnx * lx + wny * ly + wnz * lz;
++    if (ndl < 0.0) ndl = 0.0;
++    if (comp == 2u && spec > 0.0) ndl = ge_powf(ndl, spec);   /* powered diffuse */
++    float addr = att * (pf(l + 5) * mar + pf(l + 8) * mdr * ndl);
++    float addg = att * (pf(l + 6) * mag + pf(l + 9) * mdg * ndl);
++    float addb = att * (pf(l + 7) * mab + pf(l + 10) * mdb * ndl);
++    lr = lr + addr; lg = lg + addg; lb = lb + addb;
++    if ((comp & 1u) != 0u && ndl > 0.0) {   /* specular, Blinn half-vector with eye (0,0,1) */
++        float hx = lx, hy = ly, hz = lz + 1.0;
++        float hd2 = hx * hx + hy * hy + hz * hz;
++        float hd = sqrt_rn(hd2);
++        if (hd > 0.0) {
++            float nh = wnx * hx + wny * hy + wnz * hz;
++            float ndh = div_rn(nh, hd);
++            if (ndh > 0.0) {
++                float sp = spec > 0.0 ? ge_powf(ndh, spec) : ndh;
++                float spr = att * pf(l + 15) * msr * sp;
++                float spg = att * pf(l + 16) * msg * sp;
++                float spb = att * pf(l + 17) * msb * sp;
++                lr = lr + spr; lg = lg + spg; lb = lb + spb;
++            }
++        }
++    }
++}
++
 +/* The PSP's depth-range test (minz, maxz) under F_PERSP, which psp.frag ran per pixel as round(z * 65535) in [minz, maxz]:
 + * the planes z = minz - 0.5 and z = maxz + 0.5 in the depth's own units, clip-space linear (z - lo w and hi w - z), keep the
 + * same pixels and change no depth written. */
@@ -393,13 +444,33 @@ index 5d24f2e6..2c2633c6 100644
 +    vec3 nrm = in_nrm;
      int nw = int(pu(P_WEIGHTS));
      if (nw > 0) {
-         float w[8] = float[8](in_w0.x, in_w0.y, in_w0.z, in_w0.w, in_w1.x, in_w1.y, in_w1.z, in_w1.w);
+-        float w[8] = float[8](in_w0.x, in_w0.y, in_w0.z, in_w0.w, in_w1.x, in_w1.y, in_w1.z, in_w1.w);
 -        precise float px = 0.0, py = 0.0, pz = 0.0, nx = 0.0, ny = 0.0, nz = 0.0;
-+        float px = 0.0, py = 0.0, pz = 0.0, nx = 0.0, ny = 0.0, nz = 0.0;
-         for (int i = 0; i < nw; i++) {
-             if (w[i] == 0.0) continue;
-             vec3 t = mat43(P_BONE + 12 * i, in_pos);
-@@ -453,25 +403,47 @@ void main() {
+-        for (int i = 0; i < nw; i++) {
+-            if (w[i] == 0.0) continue;
+-            vec3 t = mat43(P_BONE + 12 * i, in_pos);
+-            px = px + t.x * w[i]; py = py + t.y * w[i]; pz = pz + t.z * w[i];
+-            vec3 tn = mat33(P_BONE + 12 * i, in_nrm);
+-            nx = nx + tn.x * w[i]; ny = ny + tn.y * w[i]; nz = nz + tn.z * w[i];
+-        }
+-        pos = vec3(px, py, pz);
+-        nrm = vec3(nx, ny, nz);
++        /* bone by bone, each call at a constant record offset (the record then reads as constants, not memory) */
++        vec3 sp = vec3(0.0), sn = vec3(0.0);
++        skin(P_BONE + 0, in_w0.x, sp, sn);
++        if (nw > 1) skin(P_BONE + 12, in_w0.y, sp, sn);
++        if (nw > 2) skin(P_BONE + 24, in_w0.z, sp, sn);
++        if (nw > 3) skin(P_BONE + 36, in_w0.w, sp, sn);
++        if (nw > 4) skin(P_BONE + 48, in_w1.x, sp, sn);
++        if (nw > 5) skin(P_BONE + 60, in_w1.y, sp, sn);
++        if (nw > 6) skin(P_BONE + 72, in_w1.z, sp, sn);
++        if (nw > 7) skin(P_BONE + 84, in_w1.w, sp, sn);
++        pos = sp;
++        nrm = sn;
+     }
+ 
+     /* transform_model_vtx_clip */
+@@ -453,25 +455,47 @@ void main() {
      if (fog_mode == 1u) {
          fog = pf(P_FOG + 2);
      } else if (fog_mode == 2u) {
@@ -452,68 +523,59 @@ index 5d24f2e6..2c2633c6 100644
          int la = (mupd & 1u) != 0u ? clamp8((a * int(pu(P_AMBALPHA)) + 127) / 255) : int(pu(P_LITALPHA));
          float mar = pf(P_MATAMB + 0), mag = pf(P_MATAMB + 1), mab = pf(P_MATAMB + 2);
          float mdr = pf(P_MATDIF + 0), mdg = pf(P_MATDIF + 1), mdb = pf(P_MATDIF + 2);
-@@ -480,70 +452,103 @@ void main() {
+@@ -480,70 +504,69 @@ void main() {
          if ((mupd & 1u) != 0u) { mar = vrf; mag = vgf; mab = vbf; }
          if ((mupd & 2u) != 0u) { mdr = vrf; mdg = vgf; mdb = vbf; }
          if ((mupd & 4u) != 0u) { msr = vrf; msg = vgf; msb = vbf; }
 -        precise float lr = pf(P_EMISSIVE + 0) + pf(P_AMB + 0) * mar;
 -        precise float lg = pf(P_EMISSIVE + 1) + pf(P_AMB + 1) * mag;
 -        precise float lb = pf(P_EMISSIVE + 2) + pf(P_AMB + 2) * mab;
-+        float lr = pf(P_EMISSIVE + 0) + pf(P_AMB + 0) * mar;
-+        float lg = pf(P_EMISSIVE + 1) + pf(P_AMB + 1) * mag;
-+        float lb = pf(P_EMISSIVE + 2) + pf(P_AMB + 2) * mab;
-         for (int i = 0; i < 4; i++) {
-             int l = P_LIGHT + L_WORDS * i;
-             if (pu(l + 0) == 0u) continue;
+-        for (int i = 0; i < 4; i++) {
+-            int l = P_LIGHT + L_WORDS * i;
+-            if (pu(l + 0) == 0u) continue;
 -            precise float lx = pf(l + 2), ly = pf(l + 3), lz = pf(l + 4);
-+            float lx = pf(l + 2), ly = pf(l + 3), lz = pf(l + 4);
-             float att = 1.0;
-             if (pu(l + 1) != 0u) {   /* point or spot: from the vertex, attenuated */
-                 lx = lx - wp.x; ly = ly - wp.y; lz = lz - wp.z;
+-            float att = 1.0;
+-            if (pu(l + 1) != 0u) {   /* point or spot: from the vertex, attenuated */
+-                lx = lx - wp.x; ly = ly - wp.y; lz = lz - wp.z;
 -                precise float d2 = lx * lx + ly * ly + lz * lz;
-+                float d2 = lx * lx + ly * ly + lz * lz;
-                 float d = sqrt_rn(d2);
+-                float d = sqrt_rn(d2);
 -                precise float den = pf(l + 11) + pf(l + 12) * d + pf(l + 13) * d2;
-+                float den = pf(l + 11) + pf(l + 12) * d + pf(l + 13) * d2;
-                 att = den > 0.0 ? clampf01(div_rn(1.0, den)) : 1.0;
-                 if (d > 0.0) { lx = div_rn(lx, d); ly = div_rn(ly, d); lz = div_rn(lz, d); }
-             }
-             uint comp = pu(l + 14);
+-                att = den > 0.0 ? clampf01(div_rn(1.0, den)) : 1.0;
+-                if (d > 0.0) { lx = div_rn(lx, d); ly = div_rn(ly, d); lz = div_rn(lz, d); }
+-            }
+-            uint comp = pu(l + 14);
 -            precise float ndl = wnx * lx + wny * ly + wnz * lz;
-+            float ndl = wnx * lx + wny * ly + wnz * lz;
-             if (ndl < 0.0) ndl = 0.0;
-             if (comp == 2u && spec > 0.0) ndl = ge_powf(ndl, spec);   /* powered diffuse */
+-            if (ndl < 0.0) ndl = 0.0;
+-            if (comp == 2u && spec > 0.0) ndl = ge_powf(ndl, spec);   /* powered diffuse */
 -            precise float addr = att * (pf(l + 5) * mar + pf(l + 8) * mdr * ndl);
 -            precise float addg = att * (pf(l + 6) * mag + pf(l + 9) * mdg * ndl);
 -            precise float addb = att * (pf(l + 7) * mab + pf(l + 10) * mdb * ndl);
-+            float addr = att * (pf(l + 5) * mar + pf(l + 8) * mdr * ndl);
-+            float addg = att * (pf(l + 6) * mag + pf(l + 9) * mdg * ndl);
-+            float addb = att * (pf(l + 7) * mab + pf(l + 10) * mdb * ndl);
-             lr = lr + addr; lg = lg + addg; lb = lb + addb;
-             if ((comp & 1u) != 0u && ndl > 0.0) {   /* specular, Blinn half-vector with eye (0,0,1) */
+-            lr = lr + addr; lg = lg + addg; lb = lb + addb;
+-            if ((comp & 1u) != 0u && ndl > 0.0) {   /* specular, Blinn half-vector with eye (0,0,1) */
 -                precise float hx = lx, hy = ly, hz = lz + 1.0;
 -                precise float hd2 = hx * hx + hy * hy + hz * hz;
-+                float hx = lx, hy = ly, hz = lz + 1.0;
-+                float hd2 = hx * hx + hy * hy + hz * hz;
-                 float hd = sqrt_rn(hd2);
-                 if (hd > 0.0) {
+-                float hd = sqrt_rn(hd2);
+-                if (hd > 0.0) {
 -                    precise float nh = wnx * hx + wny * hy + wnz * hz;
-+                    float nh = wnx * hx + wny * hy + wnz * hz;
-                     float ndh = div_rn(nh, hd);
-                     if (ndh > 0.0) {
-                         float sp = spec > 0.0 ? ge_powf(ndh, spec) : ndh;
+-                    float ndh = div_rn(nh, hd);
+-                    if (ndh > 0.0) {
+-                        float sp = spec > 0.0 ? ge_powf(ndh, spec) : ndh;
 -                        precise float spr = att * pf(l + 15) * msr * sp;
 -                        precise float spg = att * pf(l + 16) * msg * sp;
 -                        precise float spb = att * pf(l + 17) * msb * sp;
-+                        float spr = att * pf(l + 15) * msr * sp;
-+                        float spg = att * pf(l + 16) * msg * sp;
-+                        float spb = att * pf(l + 17) * msb * sp;
-                         lr = lr + spr; lg = lg + spg; lb = lb + spb;
-                     }
-                 }
-             }
-         }
+-                        lr = lr + spr; lg = lg + spg; lb = lb + spb;
+-                    }
+-                }
+-            }
+-        }
 -        precise float sr = lr * 255.0 + 0.5, sg = lg * 255.0 + 0.5, sb = lb * 255.0 + 0.5;
++        float lr = pf(P_EMISSIVE + 0) + pf(P_AMB + 0) * mar;
++        float lg = pf(P_EMISSIVE + 1) + pf(P_AMB + 1) * mag;
++        float lb = pf(P_EMISSIVE + 2) + pf(P_AMB + 2) * mab;
++        light(P_LIGHT + 0 * L_WORDS, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
++        light(P_LIGHT + 1 * L_WORDS, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
++        light(P_LIGHT + 2 * L_WORDS, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
++        light(P_LIGHT + 3 * L_WORDS, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
 +        float sr = lr * 255.0 + 0.5, sg = lg * 255.0 + 0.5, sb = lb * 255.0 + 0.5;
          r = clamp8(int(sr)); g = clamp8(int(sg)); b = clamp8(int(sb)); a = clamp8(la);
      }

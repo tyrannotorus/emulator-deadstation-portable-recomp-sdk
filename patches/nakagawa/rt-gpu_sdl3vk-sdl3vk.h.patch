@@ -1,0 +1,14 @@
+diff --git a/src/rt/gpu_sdl3vk/sdl3vk.h b/src/rt/gpu_sdl3vk/sdl3vk.h
+index e2636248..b9480651 100644
+--- a/src/rt/gpu_sdl3vk/sdl3vk.h
++++ b/src/rt/gpu_sdl3vk/sdl3vk.h
+@@ -195,6 +195,9 @@ int  sdl3vk_window_pixel_size(int *w, int *h);
+  * sdl3vk_present_rgba. Same return semantics. */
+ int  sdl3vk_present_image(void *vk_image);
+ int  sdl3vk_present_image_ex(void *vk_image, int srcw, int srch);
++/* (the Brick's presenter) the top-left srcw x srch of an imgw x imgh image, sampled through vk_view where it is: in
++ * SHADER_READ_ONLY_OPTIMAL, its writes made visible by its producer earlier on the same queue */
++int  sdl3vk_present_view_ex(void *vk_view, int imgw, int imgh, int srcw, int srch);
+ 
+ /* Wait only for presentation submissions that still read `vk_image`.  GE target
+  * destruction uses this instead of draining the entire Vulkan device. */

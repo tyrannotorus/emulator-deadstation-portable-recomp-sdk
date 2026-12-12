@@ -21,52 +21,8 @@ namespace
 Video video;
 bool started = false;
 
-// the copy of the GE's last frame, sampled by the page's draw
-struct Copy
-{
-	vk::UniqueImage image;
-	vk::UniqueDeviceMemory memory;
-	vk::UniqueImageView view;
-	uint32_t width = 0, height = 0;
-	bool shaderReady = false;
-	int page = -1;	// the panel page the frame that last read this copy went to
-};
-Copy copies[2];
-unsigned nextCopy = 0;
-vk::UniqueCommandPool pool;
-vk::UniqueCommandBuffer commands[2];
+// the fence of the last page drawn from a GE image (sdl3vk_wait_image)
 vk::Fence lastFence;
-
-uint32_t memoryType(vk::PhysicalDevice pd, uint32_t bits, vk::MemoryPropertyFlags flags)
-{
-	const auto props = pd.getMemoryProperties();
-	for (uint32_t i = 0; i < props.memoryTypeCount; i++)
-		if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags)
-			return i;
-	return UINT32_MAX;
-}
-
-bool makeCopy(Copy& c, uint32_t w, uint32_t h)
-{
-	const Video::Device d = video.gpuDevice();
-	c.view.reset();
-	c.image.reset();
-	c.memory.reset();
-	c.image = d.device.createImageUnique(vk::ImageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, vk::Format::eR8G8B8A8Unorm,
-			vk::Extent3D(w, h, 1), 1, 1, vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal,
-			vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled));
-	const vk::MemoryRequirements req = d.device.getImageMemoryRequirements(*c.image);
-	const uint32_t type = memoryType(d.physicalDevice, req.memoryTypeBits, vk::MemoryPropertyFlagBits::eDeviceLocal);
-	if (type == UINT32_MAX)
-		return false;
-	c.memory = d.device.allocateMemoryUnique(vk::MemoryAllocateInfo(req.size, type));
-	d.device.bindImageMemory(*c.image, *c.memory, 0);
-	c.view = d.device.createImageViewUnique(vk::ImageViewCreateInfo(vk::ImageViewCreateFlags(), *c.image, vk::ImageViewType::e2D,
-			vk::Format::eR8G8B8A8Unorm, vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
-	c.width = w, c.height = h;
-	c.shaderReady = false;
-	return true;
-}
 
 // the game's picture in the 4:3 middle of the page (the Brick's whole 1024 x 768, an H700's 640 x 480: all of an RG40XXH's, the
 // middle of an RG SP's 720 x 480), letterboxed in it. The GE draws it at that size (brick_render_scale): shown 1:1
@@ -140,10 +96,6 @@ extern "C" int brick_video_init(void)
 			exts += std::string(" ") + e.extensionName.data();
 		DS_LOG("brick video: device extensions:%s", exts.c_str());
 	}
-	pool = d.device.createCommandPoolUnique(vk::CommandPoolCreateInfo(vk::CommandPoolCreateFlagBits::eResetCommandBuffer, d.queueFamily));
-	auto cmds = d.device.allocateCommandBuffersUnique(vk::CommandBufferAllocateInfo(*pool, vk::CommandBufferLevel::ePrimary, 2));
-	commands[0] = std::move(cmds[0]);
-	commands[1] = std::move(cmds[1]);
 	return 1;
 }
 
@@ -176,11 +128,6 @@ extern "C" void brick_video_term(void)
 	video.submitDrain();
 	video.gpuDevice().device.waitIdle();
 	lastFence = nullptr;
-	commands[0].reset();
-	commands[1].reset();
-	pool.reset();
-	for (Copy& c : copies)
-		c = Copy();
 	video.term();
 }
 
@@ -229,9 +176,13 @@ extern "C" int sdl3vk_get_vk(Sdl3VkInfo *out)
 }
 
 // the GE's frame: its image (in TRANSFER_SRC_OPTIMAL, its writes submitted before this), srcw x srch of it shown
-extern "C" int sdl3vk_present_image_ex(void *vk_image, int srcw, int srch)
+// the GE's shown picture, the top-left srcw x srch of its imgw x imgh image, drawn into the page from the image itself: in
+// SHADER_READ_ONLY_OPTIMAL (where its render pass leaves it: no transition, which on this GPU costs a pass over the image),
+// the GE's barrier before it on this queue (sdl3vk.h). The GE draws that image again only after this page's draw is queued (the
+// page is taken here, before the renderer goes on), and its next render pass's barrier waits for the draw's reads.
+extern "C" int sdl3vk_present_view_ex(void *vk_view, int imgw, int imgh, int srcw, int srch)
 {
-	if (!video.ready() || vk_image == nullptr || srcw <= 0 || srch <= 0)
+	if (!video.ready() || vk_view == nullptr || srcw <= 0 || srch <= 0 || imgw < srcw || imgh < srch)
 		return 0;
 	// two frames already waiting for the panel (it runs a hair slower than the game): this one given up rather than the renderer,
 	// and so the game, held for it
@@ -243,40 +194,9 @@ extern "C" int sdl3vk_present_image_ex(void *vk_image, int srcw, int srch)
 		DS_LOG("brick video: a frame given up, two waiting for the panel (%lu so far, at %.1f s)", ++given, (double)t.tv_sec + t.tv_nsec * 1e-9);
 		return 1;
 	}
-	const Video::Device d = video.gpuDevice();
-	Copy& c = copies[nextCopy];
-	vk::CommandBuffer cmd = *commands[nextCopy];
-	nextCopy ^= 1;
-	// this copy and its commands were last used two frames ago: that frame drawn first (the screen's submissions go through its
-	// submit thread; reset while that frame still waited there, an older page would show a newer picture)
-	if (c.page >= 0)
-		video.waitPageDrawn((uint32_t)c.page);
-	if ((c.width != (uint32_t)srcw || c.height != (uint32_t)srch) && !makeCopy(c, (uint32_t)srcw, (uint32_t)srch))
-		return 0;
-	cmd.reset();
-	cmd.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
-	const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
-	// the GE's writes before the copy reads them
-	const vk::MemoryBarrier written(vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
-			vk::AccessFlagBits::eTransferRead);
-	const vk::ImageMemoryBarrier toDst(c.shaderReady ? vk::AccessFlagBits::eShaderRead : vk::AccessFlags(), vk::AccessFlagBits::eTransferWrite,
-			vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *c.image, range);
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eFragmentShader,
-			vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags(), written, nullptr, toDst);
-	const vk::ImageSubresourceLayers layers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
-	const vk::ImageBlit blit(layers, { vk::Offset3D(0, 0, 0), vk::Offset3D(srcw, srch, 1) }, layers,
-			{ vk::Offset3D(0, 0, 0), vk::Offset3D(srcw, srch, 1) });
-	cmd.blitImage((VkImage)vk_image, vk::ImageLayout::eTransferSrcOptimal, *c.image, vk::ImageLayout::eTransferDstOptimal, blit,
-			vk::Filter::eNearest);
-	const vk::ImageMemoryBarrier toGeneral(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead, vk::ImageLayout::eTransferDstOptimal,
-			vk::ImageLayout::eGeneral, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *c.image, range);
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, vk::DependencyFlags(), nullptr, nullptr,
-			toGeneral);
-	cmd.end();
-	c.shaderReady = true;
 	letterbox((uint32_t)srcw, (uint32_t)srch);
-	lastFence = video.frameImage(*c.view, (uint32_t)srcw, (uint32_t)srch, 0, 0, (uint32_t)srcw, (uint32_t)srch, cmd);
-	c.page = (int)video.lastPage();
+	lastFence = video.frameImage(vk::ImageView((VkImageView)vk_view), (uint32_t)imgw, (uint32_t)imgh, 0, 0, (uint32_t)srcw,
+			(uint32_t)srch, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal);
 	return 1;
 }
 
@@ -286,7 +206,7 @@ extern "C" int sdl3vk_present_image(void *vk_image)
 	return 0;
 }
 
-// a GE target about to go: nothing of ours reads it once the last copy's submission is done
+// a GE image about to go: nothing of ours reads it once the last page drawn from one is done
 extern "C" int sdl3vk_wait_image(void *vk_image)
 {
 	(void)vk_image;

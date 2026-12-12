@@ -84,7 +84,7 @@ public:
 	// width x height of that imageWidth x imageHeight image. before: the GPU's own commands (ended), submitted with the
 	// frame's in one submission; the fence returned signals when both are done.
 	vk::Fence frameImage(vk::ImageView view, uint32_t imageWidth, uint32_t imageHeight, uint32_t x, uint32_t y, uint32_t width,
-			uint32_t height, vk::CommandBuffer before = nullptr);
+			uint32_t height, vk::CommandBuffer before = nullptr, vk::ImageLayout layout = vk::ImageLayout::eGeneral);
 	// A frame a module's GPU draws straight into the next page, for no copy of it: the page's number, where the frame is the page's
 	// size and nothing of ours goes over it, or -1. Draw it in eGeneral (its format, Panel::format()) in the commands given to framePage.
 	int pageForFrame(uint32_t width, uint32_t height) const;
@@ -137,6 +137,7 @@ private:
 		vk::DescriptorSet set;
 		vk::DescriptorSet externalSet;	// frameImage's image
 		VkImageView externalView = VK_NULL_HANDLE;
+		vk::ImageLayout externalLayout = vk::ImageLayout::eGeneral;
 		vk::UniqueCommandBuffer commands;
 		vk::UniqueFence fence;
 		vk::UniqueFramebuffer framebuffer;
@@ -163,6 +164,7 @@ private:
 		vk::ImageView view;
 		uint32_t imageWidth, imageHeight, x, y;
 		bool drawnThere = false;	// in the page already, by the commands given with it (framePage)
+		vk::ImageLayout layout = vk::ImageLayout::eGeneral;	// the layout the image is sampled in
 	};
 	vk::Fence draw(unsigned width, unsigned height, Format format, bool upload, const External *external = nullptr,
 			vk::CommandBuffer before = nullptr);

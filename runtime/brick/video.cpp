@@ -441,11 +441,12 @@ double Video::takeSubmitting()
 }
 
 vk::Fence Video::frameImage(vk::ImageView view, uint32_t imageWidth, uint32_t imageHeight, uint32_t x, uint32_t y,
-		uint32_t width, uint32_t height, vk::CommandBuffer before)
+		uint32_t width, uint32_t height, vk::CommandBuffer before, vk::ImageLayout layout)
 {
 	if (!isReady)
 		return nullptr;
-	const External e = { view, imageWidth, imageHeight, x, y };
+	External e = { view, imageWidth, imageHeight, x, y };
+	e.layout = layout;
 	return draw(width, height, textureFormat, false, &e, before);
 }
 
@@ -556,11 +557,12 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 	}
 	else
 	{
-		if (p.externalView != (VkImageView)external->view)
+		if (p.externalView != (VkImageView)external->view || p.externalLayout != external->layout)
 		{
-			vk::DescriptorImageInfo info(*sampler, external->view, vk::ImageLayout::eGeneral);
+			vk::DescriptorImageInfo info(*sampler, external->view, external->layout);
 			device->updateDescriptorSets(vk::WriteDescriptorSet(p.externalSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, info), nullptr);
 			p.externalView = external->view;
+			p.externalLayout = external->layout;
 		}
 		set = p.externalSet;
 		const float iw = (float)external->imageWidth, ih = (float)external->imageHeight;
@@ -576,12 +578,14 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 	const vk::ClearValue clears[2] = { vk::ClearColorValue(), vk::ClearDepthStencilValue(1.f, 0) };
 	cmd.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *p.framebuffer, vk::Rect2D({ 0, 0 }, extent), layered ? 2u : 0u, clears),
 			vk::SubpassContents::eInline);
-	// (an image the page's own size, the whole of it: pixel for pixel, 2-3 ms of this GPU's on every frame otherwise)
-	const bool exact = external != nullptr && external->x == 0 && external->y == 0 && width == external->imageWidth && height == external->imageHeight && width == extent.width && height == extent.height;
+	const bool whole = picture.extent.width == 0 || picture.extent.height == 0;
+	const vk::Rect2D r = whole ? vk::Rect2D({ 0, 0 }, extent) : picture;
+	// (a part of an image the picture's own size: pixel for pixel, each page pixel its texel, 2-3 ms of this GPU's on every frame
+	// otherwise)
+	const bool exact = external != nullptr && width == r.extent.width && height == r.extent.height &&
+			external->x + width <= external->imageWidth && external->y + height <= external->imageHeight;
 	cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, exact ? *exactPipeline : *pipeline);
 	{
-		const bool whole = picture.extent.width == 0 || picture.extent.height == 0;
-		const vk::Rect2D r = whole ? vk::Rect2D({ 0, 0 }, extent) : picture;
 		// (a picture smaller than the page: the rest black, not what the page's memory held, a page loaded as don't-care)
 		if (!whole)
 		{
@@ -592,7 +596,16 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 		cmd.setScissor(0, r);
 	}
 	cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, set, nullptr);
-	cmd.pushConstants(*pipelineLayout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(fp), &fp);
+	if (exact)
+	{
+		// frame_exact.frag: the texel is the page pixel moved by uvMin (whole numbers: the part's corner less the picture's)
+		FramePush ep = fp;
+		ep.uvMin[0] = (float)external->x - (float)r.offset.x;
+		ep.uvMin[1] = (float)external->y - (float)r.offset.y;
+		cmd.pushConstants(*pipelineLayout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(ep), &ep);
+	}
+	else
+		cmd.pushConstants(*pipelineLayout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(fp), &fp);
 	cmd.draw(3, 1, 0, 0);
 	if (layer != nullptr)
 		layer->draw(cmd, i, set, { { fp.uvScale[0], fp.uvScale[1] }, { fp.uvMax[0], fp.uvMax[1] }, { fp.uvOffset[0], fp.uvOffset[1] },
