@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 static uint64_t nowNs(void)
 {
@@ -167,6 +171,20 @@ SDL_Thread *SDL_CreateThreadRuntime(SDL_ThreadFunction fn, const char *name, voi
 	return t;
 }
 void SDL_DetachThread(SDL_Thread *thread) { if (thread) pthread_detach(thread->t); }
+/* Linux's nice is the calling thread's own: LOW runs behind the game's threads (pipelines made ahead), NORMAL at 0 */
+bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
+{
+	int nice_v;
+	if (priority == SDL_THREAD_PRIORITY_LOW)
+		nice_v = 10;
+	else if (priority == SDL_THREAD_PRIORITY_NORMAL)
+		nice_v = 0;
+	else
+		return SDL_SetError("SDL_SetCurrentThreadPriority: only low and normal on the Brick");
+	if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice_v) != 0)
+		return SDL_SetError("setpriority: %s", strerror(errno));
+	return true;
+}
 void SDL_WaitThread(SDL_Thread *thread, int *status)
 {
 	if (!thread)
