@@ -68,8 +68,8 @@ bool makeCopy(Copy& c, uint32_t w, uint32_t h)
 	return true;
 }
 
-// the game's picture (Vert+'s 480 x 360, the PSP's 480 x 272, or that times the GE's scale) in the 4:3 middle of the page (the
-// Brick's whole 1024 x 768, an H700's 640 x 480: all of an RG40XXH's, the middle of an RG SP's 720 x 480), letterboxed in it
+// the game's picture in the 4:3 middle of the page (the Brick's whole 1024 x 768, an H700's 640 x 480: all of an RG40XXH's, the
+// middle of an RG SP's 720 x 480), letterboxed in it. The GE draws it at that size (brick_render_scale): shown 1:1
 void letterbox(uint32_t w, uint32_t h)
 {
 	const vk::Extent2D page = video.panel().extent();
@@ -81,6 +81,25 @@ void letterbox(uint32_t w, uint32_t h)
 }
 
 }	// namespace
+
+// the scale the GE draws the game's picture at (gegpu_init): the size it is shown at, so the picture is drawn at the screen's own
+// resolution (Vert+'s 480 x 360 at 32 / 15 on the Brick's 1024 x 768, at 4 / 3 on an H700's 640 x 480). A picture of guest_w x
+// guest_h guest pixels fills the 4:3 middle of the page (letterbox) at num / den device pixels a guest pixel: the smaller of the
+// two axes' scales, the picture never cut
+extern "C" int brick_render_scale(uint32_t guest_w, uint32_t guest_h, uint32_t *num, uint32_t *den)
+{
+	if (!video.ready() || guest_w == 0 || guest_h == 0)
+		return 0;
+	const vk::Extent2D page = video.panel().extent();
+	const uint32_t aw = std::min(page.width, page.height * 4 / 3), ah = aw * 3 / 4;
+	if ((uint64_t)aw * guest_h <= (uint64_t)ah * guest_w)
+		*num = aw, *den = guest_w;
+	else
+		*num = ah, *den = guest_h;
+	DS_LOG("brick video: the GE draws the picture at the screen's resolution: %u x %u guest pixels at %u / %u", guest_w, guest_h,
+			*num, *den);
+	return 1;
+}
 
 extern "C" int brick_video_init(void)
 {

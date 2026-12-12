@@ -22,10 +22,47 @@ __attribute__((constructor)) static void shim_start(void) { s_start = nowNs(); }
 
 Uint64 SDL_GetTicksNS(void) { return nowNs() - s_start; }
 
+/* (dev, DSP_HLETIME=1) the game's thread's sleeps and condition waits here, summed by the caller's address (gui_brick.c says them
+ * every 5 s with the thread's run and run-queue time: where its wall time goes) */
+static __thread int t_game;
+#define SLEEP_SITES 12
+static uintptr_t s_sleep_site[SLEEP_SITES];
+static uint64_t s_sleep_ns[SLEEP_SITES], s_sleep_n[SLEEP_SITES];
+void brick_game_thread_is_this(void) { t_game = 1; }
+static void sleep_note(uintptr_t site, uint64_t t0)
+{
+	const uint64_t d = nowNs() - t0;
+	for (int i = 0; i < SLEEP_SITES; i++)
+		if (s_sleep_site[i] == site || s_sleep_site[i] == 0) {
+			s_sleep_site[i] = site;
+			s_sleep_ns[i] += d;
+			s_sleep_n[i]++;
+			return;
+		}
+}
+/* "site ms (count)" for each, then the sums start over; the game's thread only */
+int brick_game_sleeps(char *out, size_t n, uint64_t *total_ns)
+{
+	int o = 0;
+	*total_ns = 0;
+	for (int i = 0; i < SLEEP_SITES && s_sleep_site[i]; i++) {
+		*total_ns += s_sleep_ns[i];
+		if (s_sleep_n[i] && o < (int)n - 48)
+			o += snprintf(out + o, n - (size_t)o, " 0x%lx %.0f ms (%llu)", (unsigned long)s_sleep_site[i], (double)s_sleep_ns[i] * 1e-6,
+						  (unsigned long long)s_sleep_n[i]);
+		s_sleep_ns[i] = s_sleep_n[i] = 0;
+	}
+	return o;
+}
+#define SLEEP_FROM() const uint64_t sleep_t0 = t_game ? nowNs() : 0; const uintptr_t sleep_site = (uintptr_t)__builtin_return_address(0)
+#define SLEEP_TO() do { if (t_game) sleep_note(sleep_site, sleep_t0); } while (0)
+
 void SDL_DelayNS(Uint64 ns)
 {
+	SLEEP_FROM();
 	struct timespec t = { (time_t)(ns / 1000000000u), (long)(ns % 1000000000u) };
 	while (nanosleep(&t, &t) != 0 && errno == EINTR) { }
+	SLEEP_TO();
 }
 
 /* a sleep to an absolute deadline on the monotonic clock (Linux's high-resolution timers: tens of microseconds), not a spin: the
@@ -33,9 +70,11 @@ void SDL_DelayNS(Uint64 ns)
  * passively cooled device */
 void SDL_DelayPrecise(Uint64 ns)
 {
+	SLEEP_FROM();
 	const uint64_t until = nowNs() + ns;
 	struct timespec t = { (time_t)(until / 1000000000u), (long)(until % 1000000000u) };
 	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) { }
+	SLEEP_TO();
 }
 
 struct SDL_Mutex { pthread_mutex_t m; };
@@ -81,11 +120,18 @@ void SDL_DestroyCondition(SDL_Condition *cond)
 		free(cond);
 	}
 }
-void SDL_WaitCondition(SDL_Condition *cond, SDL_Mutex *mutex) { pthread_cond_wait(&cond->c, &mutex->m); }
+void SDL_WaitCondition(SDL_Condition *cond, SDL_Mutex *mutex)
+{
+	SLEEP_FROM();
+	pthread_cond_wait(&cond->c, &mutex->m);
+	SLEEP_TO();
+}
 bool SDL_WaitConditionTimeout(SDL_Condition *cond, SDL_Mutex *mutex, Sint32 timeoutMS)
 {
+	SLEEP_FROM();
 	if (timeoutMS < 0) {
 		pthread_cond_wait(&cond->c, &mutex->m);
+		SLEEP_TO();
 		return true;
 	}
 	struct timespec t;
@@ -93,7 +139,9 @@ bool SDL_WaitConditionTimeout(SDL_Condition *cond, SDL_Mutex *mutex, Sint32 time
 	t.tv_sec += timeoutMS / 1000;
 	t.tv_nsec += (long)(timeoutMS % 1000) * 1000000L;
 	if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
-	return pthread_cond_timedwait(&cond->c, &mutex->m, &t) == 0;
+	const bool signalled = pthread_cond_timedwait(&cond->c, &mutex->m, &t) == 0;
+	SLEEP_TO();
+	return signalled;
 }
 
 void brick_affinity(int core);

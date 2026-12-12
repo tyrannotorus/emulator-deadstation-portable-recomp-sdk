@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..3883d6a6 100644
+index a8181551..54b6b503 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
 @@ -17,19 +17,24 @@
@@ -31,6 +31,15 @@ index a8181551..3883d6a6 100644
  
  /* flags bits (pc.cfg.x >> 8): 1 textured, 2 texfunc-RGBA, 4 color-double, 8 fog,
   * 16 persp (apply minz/maxz), 32 clear mode, 64 nearest filter (both TEXFILTER fields),
+@@ -63,7 +68,7 @@ layout(push_constant) uniform PC {
+     vec4  fogcol;   /* rgb = GE_FOGCOLOR / 255 */
+     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect) */
+     ivec4 dith;     /* 4x4 GE dither matrix, one row per component, 4 x s8 packed per int */
+-    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16, y = render scale (>= 1),
++    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16, y = render scale (>= 1, a float's bits),
+                        z = stencil test (32768: the constant stencil), w = stencil ops |
+                        alpha write mask<<24 */
+     vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
 @@ -136,23 +141,33 @@ int quant_alpha(int a, int fbfmt) {
      return a;
  }
@@ -47,10 +56,12 @@ index a8181551..3883d6a6 100644
      int fbfmt = (flags >> 10) & 3;
  
      /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
-      * any discard). Per device pixel; times the render scale they are per PSP pixel. */
-     float lod_scale = float(max(pc.bl.y, 1));
+-     * any discard). Per device pixel; times the render scale they are per PSP pixel. */
+-    float lod_scale = float(max(pc.bl.y, 1));
 -    vec2 duv_dx = dFdxFine(v_uv) * lod_scale, duv_dy = dFdyFine(v_uv) * lod_scale;
 -    float drw_dx = dFdxFine(v_rw) * lod_scale, drw_dy = dFdyFine(v_rw) * lod_scale;
++     * any discard). Per device pixel; times the render scale (bl.y: a float's bits, ge_gpu.c) they are per PSP pixel. */
++    float lod_scale = max(intBitsToFloat(pc.bl.y), 1.0);
 +    vec2 duv_dx = vec2(0.0), duv_dy = vec2(0.0);
 +    float drw_dx = 0.0, drw_dy = 0.0;
 +    if ((flags & 16384) != 0) {   /* only for the per-fragment level of detail; a uniform branch, before any discard */
@@ -157,15 +168,17 @@ index a8181551..3883d6a6 100644
          if (fbfmt == 0) dpx.a = 0;   /* blending reads a 565 pixel's alpha as 0 (ge.c read_fb_px) */
          ivec3 s   = ivec3(col.rgb + 0.5);
          int   sa  = int(col.a + 0.5);
-@@ -344,7 +368,7 @@ void main() {
+@@ -344,8 +368,8 @@ void main() {
       * framebuffer pixel position (ge.c compose_px_rgba) — divide the device coordinate
       * by the render scale so upscaled rendering keeps the native pattern. Applies in
       * clear mode too, and post-blend when shader blending is active (hardware order). */
 -    if ((flags & 512) != 0 && !stencil_fail) {
+-        ivec2 fc = ivec2(gl_FragCoord.xy) / max(pc.bl.y, 1);
 +    if (false) {   /* no ordered dither: the targets hold 8 bits a channel */
-         ivec2 fc = ivec2(gl_FragCoord.xy) / max(pc.bl.y, 1);
++        ivec2 fc = ivec2(gl_FragCoord.xy / max(intBitsToFloat(pc.bl.y), 1.0));
          int row = pc.dith[fc.y & 3];
          int dv = (row >> ((fc.x & 3) * 8)) & 0xFF;
+         if (dv >= 128) dv -= 256;           /* sign-extend packed s8 */
 @@ -357,18 +381,18 @@ void main() {
       * replication — identical to ge.c pack_fb + unpack_color, so the RGBA8 image and
       * guest VRAM stay bit-identical across arbitrarily many frames. The host twin's full

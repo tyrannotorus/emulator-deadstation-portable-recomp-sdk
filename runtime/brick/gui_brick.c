@@ -142,6 +142,7 @@ void brick_control_set(const char *key, const char *inputs)
 }
 
 void brick_affinity(int core);
+void brick_game_thread_is_this(void);   /* sdl3_shim.c: its sleeps counted (DSP_HLETIME) */
 /* an axis's reach either side of its middle, by the device; 0 without it */
 static float axis_reach(int fd, int code)
 {
@@ -276,6 +277,7 @@ static void brick_init(void)
 		_exit(4);
 	}
 	brick_affinity(2);	/* the game's thread (affinity.c) */
+	brick_game_thread_is_this();
 	brick_prof_start();
 	signal(SIGTERM, on_term);
 	pthread_t t;
@@ -370,12 +372,20 @@ __attribute__((weak)) void sdk_module_frame(void);
 /* (dev) DSP_HLETIME=1: the game's frames as its thread hands them out: every 5 s, how many, how many later than 18 and 25 ms after the
  * one before, the longest, and the time spent handing them to the GE worker (it waits when the screen is behind) */
 uint64_t ge_worker_waited_ns(void);
+int brick_game_sleeps(char *out, size_t n, uint64_t *total_ns);
+/* the calling thread's time on a core (ns); the Brick's kernel has no schedstat, so the time waiting for a core is not apart */
+static uint64_t thread_cpu_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
 void hle_dev_frame_end(uint64_t frame_ns);
 void brick_prof_frame(uint64_t frame_ns);
 static void frame_timing(uint64_t handoff_ns)
 {
 	static int on = -1;
-	static uint64_t last, from, longest, handoff;
+	static uint64_t last, from, longest, handoff, ge_waited, run0;
 	static unsigned n, late18, late25, late_ge;
 	if (on < 0) on = getenv("DSP_HLETIME") != NULL;
 	if (!on) return;
@@ -389,6 +399,7 @@ static void frame_timing(uint64_t handoff_ns)
 		late25 += d > 25000000ull;
 		/* a late frame the game spent more than 3 ms of waiting for the GE in: the GE's; else the game's own */
 		const uint64_t w = ge_worker_waited_ns();
+		ge_waited += w;
 		late_ge += d > 18000000ull && w > 3000000ull;
 		hle_dev_frame_end(d);
 		brick_prof_frame(d);
@@ -396,13 +407,28 @@ static void frame_timing(uint64_t handoff_ns)
 	}
 	last = now;
 	handoff += handoff_ns;
-	if (!from) from = now;
+	if (!from) {
+		from = now;
+		run0 = thread_cpu_ns();
+	}
 	if (now - from >= 5000000000ull) {
 		fprintf(stderr, "FRAMES 5 s: %u frames, %u later than 18 ms (%u waiting for the GE), %u than 25 ms, longest %.1f ms; handing them out %.0f ms\n",
 				n, late18, late_ge, late25, (double)longest * 1e-6, (double)handoff * 1e-6);
+		/* the game's thread's wall time: on a core, asleep (by the caller), waiting for the GE, the rest (waiting for a core, or
+		 * blocked in the kernel otherwise: a lock, a file) */
+		uint64_t slept = 0;
+		char sites[512];
+		sites[0] = '\0';
+		brick_game_sleeps(sites, sizeof sites, &slept);
+		const uint64_t run1 = thread_cpu_ns();
+		const double wall = (double)(now - from) * 1e-6, run = (double)(run1 - run0) * 1e-6;
+		fprintf(stderr, "GAMETHREAD %.0f ms: running %.0f, asleep %.0f, GE waits %.0f, the rest %.0f (waiting for a core, or blocked "
+				"otherwise); asleep at%s\n", wall, run, (double)slept * 1e-6, (double)ge_waited * 1e-6,
+				wall - run - (double)slept * 1e-6 - (double)ge_waited * 1e-6, sites);
+		run0 = run1;
 		from = now;
 		n = late18 = late25 = late_ge = 0;
-		longest = handoff = 0;
+		longest = handoff = ge_waited = 0;
 	}
 }
 
