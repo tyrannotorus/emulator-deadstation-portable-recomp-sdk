@@ -1,8 +1,8 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..d1031b48 100644
+index a8181551..e2b1d6de 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
-@@ -1,108 +1,106 @@
+@@ -1,108 +1,109 @@
  #version 450
 +#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 +#extension GL_EXT_shader_16bit_storage : require
@@ -40,7 +40,8 @@ index a8181551..d1031b48 100644
 + * the PSP's rules from its state, the destination read in raster order; without a depth write, a dropped fragment writes the
 + * destination back (no discard: the GE8300, ge_gpu.c's fixed set).
 + * Specialization constants: k_discard (a test can drop a fragment), k_tnl (psp_tnl.vert's inputs), k_dst, k_src1 (output 1
-+ * blended), k_fold (the blend's factors folded here), k_aout (what output 0's alpha carries), k_simple (dev): all known from the
++ * blended), k_fold (the blend's factors folded here), k_aout (what output 0's alpha carries), k_general (the colour's general form),
++ * k_simple (dev): all known from the
 + * pipeline's place in ge_gpu.c's fixed set, so each pipeline's shader does only its own part (a Mali-G31 pays every
 + * instruction of every fragment: the general forms cost the RG40XXH's seed-42 fight twice the old build's fragment cycles). */
 +precision highp float;
@@ -101,8 +102,8 @@ index a8181551..d1031b48 100644
 + *   texenv.x, .y K (the fast form's colour scale: k k k 1); texenv.z the alpha test's M N, texenv.w its H; fogcol.x the stored
 + *   alpha's X Y; fogcol.y the destination's factor e0 e1; fogcol.z, .w the source's factor s0 (rgb) s1
 + * and the general form's, in full precision: fixa c0 c1 c2 c4, fixb E (rgb) d2, dith the fog colour (rgb) and d0, bl.x d1:
-+ *   rgb = v (c0 + c1 t + c2 ta) + t (c4 ta + E), a = va (d0 + d1 ta) + d2 ta, both clamped to 1, fog after; cfg.x bit 3
-+ *   (NM_FAST) the fast form, modulate without fog: rgba = v t K
++ *   rgb = v (c0 + c1 t + c2 ta) + t (c4 ta + E), a = va (d0 + d1 ta) + d2 ta, both clamped to 1, fog after; the fast form
++ *   (k_general false), modulate without fog: rgba = v t K
 + *   the alpha test: dropped where |a - M| N + H < 0 (M the range's centre, N -1 for a range and 1 outside it, H the half width
 + *   times -N); the stored alpha clamp(a X + Y) (the alpha, the 5551 stencil bit, a constant)
 + *   output 0: rgb (s0 + s1 a), the destination's factor e0 + e1 a in output 0's or 1's alpha */
@@ -145,6 +146,9 @@ index a8181551..d1031b48 100644
 +layout(constant_id = 7) const bool k_fold = false;
 +/* output 0's alpha: 0 the folded blend's destination factor, 1 the stored alpha, 2 none (the pipeline writes no alpha) */
 +layout(constant_id = 8) const int k_aout = 1;
++/* the colour's form: the general one (any texture function, fog) or the fast one (modulate or untextured, no fog: v t K); ge_gpu.c's
++ * fixed set has each pipeline in both (native_general) */
++layout(constant_id = 9) const bool k_general = false;
 +const int GEN_KEEP = 512;
  
 -/* PSP blend factor, integer space — exactly ge.c factor_component(): 0..255 except the
@@ -166,7 +170,6 @@ index a8181551..d1031b48 100644
 -}
 +const int F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_CLEAR = 32, F_FOLDA = 128, F_AOUT = 256, F_SHBLEND = 4096, F_STENCIL = 8192, F_LODFRAG = 16384,
 +          F_SALPHA = 32768, F_FULLC = 65536, F_FOLD = 1048576, F_CTEST = 2097152;
-+const int NM_FAST = 8;  /* native, cfg.x bit 3 (ge_gpu.c pc_native): modulate (or untextured), no fog */
 +/* a push constant word's two halves */
 +f16vec2 h2(float w) { return unpackFloat2x16(floatBitsToUint(w)); }
 +const int NM_GRAD = 16; /* cfg.x bit 4 (ge_gpu.c uv_edge_grad): a 2D primitive with an edge range, minified on the device */
@@ -198,7 +201,7 @@ index a8181551..d1031b48 100644
  int stencil_op(int op, int old, int ref, int fbfmt) {
      switch (op & 7) {
          case 0: return old;
-@@ -121,267 +119,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
+@@ -121,267 +122,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
          default: return old;
      }
  }
@@ -287,7 +290,7 @@ index a8181551..d1031b48 100644
 +        f16vec4 c;
 +        if (k_simple) {   /* (dev, DSP_SIMPLE_FRAG) the texture times the colour: the arithmetic's own cost by its absence */
 +            c = v * t;
-+        } else if ((pc.cfg.x & NM_FAST) != 0) {   /* the common draw's form apart: a branch on a push constant, uniform */
++        } else if (!k_general) {   /* the fast form, nearly every draw's */
 +            c = clamp(v * t * f16vec4(h2(pc.texenv.x), h2(pc.texenv.y)), float16_t(0.0), float16_t(1.0));
 +        } else {
 +            const vec4 vf = vec4(v), tf = vec4(t), fw = intBitsToFloat(pc.dith);

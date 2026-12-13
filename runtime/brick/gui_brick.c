@@ -288,9 +288,17 @@ static void brick_init(void)
 		fflush(stderr);
 		_exit(4);
 	}
-	/* the GE drawn by the GPU (ge_gpu.c), unless DEADSTATION_RECOMP_SOFTWARE_GE is set (the runtime's own rasterizer) */
+	/* the GE drawn by the GPU (ge_gpu.c), unless DEADSTATION_RECOMP_SOFTWARE_GE is set (the runtime's own rasterizer, dev); a GPU
+	 * renderer that does not start ends the module, its reason in the log, rather than the CPU drawing in its place */
 	const char *soft = getenv("DEADSTATION_RECOMP_SOFTWARE_GE");
-	s_gpu = !(soft && soft[0] && strcmp(soft, "0") != 0) && gegpu_init();
+	const int software = soft && soft[0] && strcmp(soft, "0") != 0;
+	s_gpu = !software && gegpu_init();
+	if (!software && !s_gpu) {
+		fprintf(stderr, "brick: the GE's GPU renderer did not start (the reason above): the module ends\n");
+		fflush(stderr);
+		brick_video_term();
+		_exit(4);
+	}
 	ge_worker_set_presenter(brick_present_now);
 	atexit(brick_exit);
 	fprintf(stderr, "brick: screen ready, the GE on the %s\n", s_gpu ? "GPU" : "CPU");

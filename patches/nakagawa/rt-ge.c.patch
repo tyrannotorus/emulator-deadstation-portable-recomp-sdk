@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge.c b/src/rt/ge.c
-index daf2aead..e639b37d 100644
+index daf2aead..24ff6709 100644
 --- a/src/rt/ge.c
 +++ b/src/rt/ge.c
 @@ -175,7 +175,13 @@ enum {
@@ -363,7 +363,7 @@ index daf2aead..e639b37d 100644
      for(int py=0;py<pv;py++)for(int px=0;px<pu;px++){
          int base=(spline?py:py*3)*nu+(spline?px:px*3);
          for(int y=0;y<tv;y++)for(int x=0;x<tu;x++){
-@@ -5181,6 +5366,104 @@ static GeTnlVtx *s_tnl_refs;
+@@ -5181,6 +5366,105 @@ static GeTnlVtx *s_tnl_refs;
  static uint32_t *s_tnl_tri;
  static uint32_t s_tnl_refs_cap, s_tnl_tri_cap;
  
@@ -418,6 +418,7 @@ index daf2aead..e639b37d 100644
 +static XlPrim *s_xl_cur;          /* the PRIM ge_tnl_try_prim prepares or takes prepared (a translated sublist's) */
 +static int s_xl_on = -1;          /* (dev) DSP_NO_XL=1: every word interpreted */
 +static uint64_t s_xl_replays, s_xl_records, s_xl_untrans, s_xl_prep_hits, s_xl_prep_new;
++static uint64_t s_xl_worded;   /* calls to lists translation keeps (not the game's per-frame ones) read word by word: xl_call */
 +static uint64_t s_xl_hash_bytes, s_xl_applied, s_xl_rprims, s_xl_calls, s_xl_resets, s_xl_maxwords, s_xl_rests, s_xl_stopfirst;
 +/* the pools full: every translation begins again */
 +/* the list table half full (mostly the game's per-frame lists, at addresses that move): only the translated lists kept */
@@ -468,7 +469,7 @@ index daf2aead..e639b37d 100644
  void ge_tnl_set_enabled(int on) { s_tnl_on = on; }
  
  void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset) {
-@@ -5192,7 +5475,7 @@ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset
+@@ -5192,7 +5476,7 @@ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset
  static int tnl_enabled(void) {
      if (s_tnl_on < 0) {
          const char *on = getenv("SR_GPU_TNL");
@@ -477,7 +478,7 @@ index daf2aead..e639b37d 100644
      }
      return s_tnl_on;
  }
-@@ -5201,6 +5484,8 @@ static int tnl_enabled(void) {
+@@ -5201,6 +5485,8 @@ static int tnl_enabled(void) {
   * shader forms from these inputs can overflow or become subnormal (a GPU may flush a subnormal
   * to zero where the host keeps it). */
  static int tnl_num_ok(float f) {
@@ -486,7 +487,7 @@ index daf2aead..e639b37d 100644
      if (f == 0.0f) return 1;
      float a = fabsf(f);
      return a >= 0x1p-40f && a <= 0x1p40f;
-@@ -5214,9 +5499,9 @@ static int tnl_nums_ok(const float *f, int n) {
+@@ -5214,9 +5500,9 @@ static int tnl_nums_ok(const float *f, int n) {
  
  /* State that changes nothing per vertex: the parts of the PRIM's state the shader supports. */
  static int tnl_state_ok(int type, const VFmt *vf) {
@@ -498,7 +499,7 @@ index daf2aead..e639b37d 100644
      if (!tnl_nums_ok(ge.world, 12) || !tnl_nums_ok(ge.view, 12) || !tnl_nums_ok(ge.proj, 16))
          return 0;
      if (vf->w_n && !tnl_nums_ok(ge.bone, 12 * vf->w_n)) return 0;
-@@ -5234,8 +5519,6 @@ static int tnl_state_ok(int type, const VFmt *vf) {
+@@ -5234,8 +5520,6 @@ static int tnl_state_ok(int type, const VFmt *vf) {
          for (int i = 0; i < GE_TNL_LIGHTS; i++) {
              if (!ge.light_on[i]) continue;
              int comp = (int)(ge.light_type[i] & 3u);
@@ -507,7 +508,7 @@ index daf2aead..e639b37d 100644
              if (!tnl_nums_ok(ge.light_pos[i], 3) || !tnl_nums_ok(ge.light_att[i], 3)) return 0;
          }
      }
-@@ -5246,40 +5529,62 @@ static int tnl_state_ok(int type, const VFmt *vf) {
+@@ -5246,40 +5530,62 @@ static int tnl_state_ok(int type, const VFmt *vf) {
   * (skinned when the format has weights). Every tested quantity is affine in the position or a
   * ratio of affine ones with cw > 0, so its extremes over the box are at corners; the margins
   * are far wider than float rounding. */
@@ -597,7 +598,7 @@ index daf2aead..e639b37d 100644
      return 1;
  }
  
-@@ -5298,6 +5603,16 @@ static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
+@@ -5298,6 +5604,16 @@ static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
   * transform_model_vtx_clip and light_vertex derive it. */
  static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      memset(p, 0, sizeof(*p));
@@ -614,7 +615,7 @@ index daf2aead..e639b37d 100644
      memcpy(p->world, ge.world, sizeof(p->world));
      memcpy(p->view, ge.view, sizeof(p->view));
      memcpy(p->proj, ge.proj, sizeof(p->proj));
-@@ -5305,6 +5620,8 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5305,6 +5621,8 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      for (int i = 0; i < 6; i++) p->vp[i] = decode_float24(ge.viewport_raw[i]);
      p->off[0] = (float)(ge.offsetx & 0xFFFF) / 16.0f;
      p->off[1] = (float)(ge.offsety & 0xFFFF) / 16.0f;
@@ -623,7 +624,7 @@ index daf2aead..e639b37d 100644
      p->tex[0] = ge.tex_scale_u; p->tex[1] = ge.tex_scale_v;
      p->tex[2] = ge.tex_off_u;   p->tex[3] = ge.tex_off_v;
      p->tex[4] = (float)ge.tex_w; p->tex[5] = (float)ge.tex_h;
-@@ -5357,102 +5674,456 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5357,102 +5675,456 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      }
  }
  
@@ -1162,7 +1163,7 @@ index daf2aead..e639b37d 100644
      s_tnl_taken++;
      s_stat.gpuprim += n / 3u;
      return 1;
-@@ -6151,7 +6822,13 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6151,7 +6823,13 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
      int type = (op >> 16) & 7;
      int count = op & 0xFFFF;
      draw_prim_note_profile(type, count);
@@ -1177,7 +1178,7 @@ index daf2aead..e639b37d 100644
      primitive_profile_note_draw(type, count, &vf);
      draw_prim_count_list(type, count, &vf);
  #ifdef SR_GE_FRONTEND_PROFILE
-@@ -6201,7 +6878,12 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6201,7 +6879,12 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
       * those reads out of the sparse event population. */
      s_primitive_profile_counting = 0;
      primitive_profile_clear_pending();
@@ -1191,7 +1192,7 @@ index daf2aead..e639b37d 100644
  
      s_primitive_profile_counting = s_primitive_profile;
      if (type == 0) {           /* points */
-@@ -6257,6 +6939,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6257,6 +6940,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = (flags & GE_IMM_FOG) != 0u;
      ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
      ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
@@ -1199,7 +1200,7 @@ index daf2aead..e639b37d 100644
      ge_note_mip_draw();
  
      if (type == 0) {
-@@ -6280,6 +6963,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6280,6 +6964,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = old_fog;
      ge.dither_enable = old_dither;
      ge.shade_gouraud = old_gouraud;
@@ -1207,7 +1208,7 @@ index daf2aead..e639b37d 100644
      g_frame_prims++;
      if (type == 6) g_ge_list_through_sprites++;
  }
-@@ -6450,7 +7134,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
+@@ -6450,7 +7135,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
      return next;
  }
  
@@ -1217,7 +1218,7 @@ index daf2aead..e639b37d 100644
      uint64_t perf_started = sr_perf_now_ns();
      if (!resume) s_ge_finish_id = 0u;   /* a new list has run no FINISH yet */
      ge_cpu_profile_configure();
-@@ -6911,6 +7597,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
+@@ -6911,6 +7598,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
               * the hardware (PPSSPP TextureCacheCommon::LoadClut). */
              uint32_t bytes = (data & 0x3F) * 32;
              if (bytes > sizeof(ge.clutram)) bytes = sizeof(ge.clutram);
@@ -1225,7 +1226,7 @@ index daf2aead..e639b37d 100644
              ge_clut_note_load(bytes);
              if (!sr_guest_span_readable(ge.clut_addr, bytes)) {
                  fprintf(stderr, "GE_LOADCLUT: invalid source span addr=0x%08" PRIx32 " bytes=%" PRIu32 "\n",
-@@ -7163,9 +7850,237 @@ static int ge_draw_observed(uint32_t op, uint32_t cmd_addr, uint32_t list_addr)
+@@ -7163,9 +7851,253 @@ static int ge_draw_observed(uint32_t op, uint32_t cmd_addr, uint32_t list_addr)
      return 0;
  }
  
@@ -1373,6 +1374,22 @@ index daf2aead..e639b37d 100644
 +    if (!xl_init() || s_draw_observer || s_ldump_f || s_hist_on || s_xr_on) return 0;
 +    if (s_ge_run_stop && atomic_load_explicit(s_ge_run_stop, memory_order_relaxed)) return 0;
 +    s_xl_calls++;
++    {   /* calls to sublists that are replayed by design but were read word by word (rewritten from call to call, not
++         * translatable, the guest's fence inside): in the log every 10 s it happens, never silently */
++        static uint32_t tick;
++        static uint64_t from;
++        if ((++tick & 1023u) == 0u) {   /* (the clock is a trap here) */
++            const uint64_t now = SDL_GetTicksNS();
++            if (!from) from = now;
++            else if (now - from >= 10000000000ull) {
++                if (s_xl_worded)
++                    fprintf(stderr, "gegpu: in 10 s, %llu calls to display lists read word by word (rewritten from call to call or not "
++                            "translatable)\n", (unsigned long long)s_xl_worded);
++                s_xl_worded = 0;
++                from = now;
++            }
++        }
++    }
 +    {   /* (dev) DSP_XLSTATS=1: the translations' work every 10 s */
 +        static int on = -1;
 +        static uint64_t from;
@@ -1410,18 +1427,18 @@ index daf2aead..e639b37d 100644
 +    XlList *L = xl_find(target);
 +    if (!L) return 0;
 +    if (L->state == 3) {   /* rewritten from call to call: interpreted, and looked at again after a while */
-+        if (--L->rest) { s_xl_rests++; return 0; }
++        if (--L->rest) { s_xl_rests++; s_xl_worded++; return 0; }
 +        L->state = 0;
 +    }
 +    if (L->state != 0) {
 +        const uint32_t bytes = L->nwords * 4u;
 +        const uint32_t st = g_ge_stall_addr & 0x0FFFFFFFu, t = target & 0x0FFFFFFFu;
-+        if (g_ge_stall_addr && st >= t && st < t + bytes) return 0;   /* the guest's fence inside it: run word by word */
++        if (g_ge_stall_addr && st >= t && st < t + bytes) { s_xl_worded++; return 0; }   /* the guest's fence inside it: run word by word */
 +        const uint8_t *p = xl_span(target, bytes);
 +        s_xl_hash_bytes += bytes;
 +        if (L->nwords > s_xl_maxwords) s_xl_maxwords = L->nwords;
 +        if (p && nat_hash(p, bytes) == L->hash) {
-+            if (L->state == 2) return 0;   /* not translatable, the same words */
++            if (L->state == 2) { s_xl_worded++; return 0; }   /* not translatable, the same words */
 +            const uint32_t offset = ge.offset;   /* the RET's: the CALL's offset back */
 +            for (uint32_t i = 0; i < L->nprim; i++) {
 +                XlPrim *P = &s_xl_prim[L->prim0 + i];
@@ -1445,7 +1462,7 @@ index daf2aead..e639b37d 100644
 +        }
 +        /* changed: translated again; rewritten twice, interpreted for a while */
 +        if (L->changes < 255u) L->changes++;
-+        if (L->changes >= 2u) { L->state = 3; L->rest = 256u; s_xl_rests++; return 0; }
++        if (L->changes >= 2u) { L->state = 3; L->rest = 256u; s_xl_rests++; s_xl_worded++; return 0; }
 +        L->state = 0;
 +    }
 +    L->prim0 = s_xl_nprim;
@@ -1463,7 +1480,7 @@ index daf2aead..e639b37d 100644
          s_sp = 0;
          s_sig_sp = 0;
          s_hw_floor = 0;
-@@ -7177,6 +8092,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7177,6 +8109,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
      uint32_t list_addr=addr;
      const int flight_ge_enabled = sr_flight_class_enabled(SR_FLIGHT_CLASS_GE);
      ge_list_begin(list_addr, resume);
@@ -1471,7 +1488,7 @@ index daf2aead..e639b37d 100644
      extern unsigned long g_tex_nonzero; unsigned long start_nz=g_tex_nonzero;
      unsigned long sig=0; unsigned long prims=0;
      int pending_signal=s_stalled_signal;
-@@ -7209,15 +8125,102 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7209,15 +8142,102 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
              return addr;
          }
          uint32_t op=MEM_R32(addr);
@@ -1576,7 +1593,7 @@ index daf2aead..e639b37d 100644
          switch (cmd) {
              case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
              /* Immediate-mode vertex registers. Only VAP submits; the other nine
-@@ -7232,6 +8235,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7232,6 +8252,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
              case GE_PRIM:
                  prims++;
                  ge_cmd_prim(op, addr - 4, list_addr, flight_ge_enabled, prims);   /* op word address (addr already advanced) */
@@ -1584,7 +1601,7 @@ index daf2aead..e639b37d 100644
                  break;
              case GE_BEZIER: case GE_SPLINE:
                  prims++;
-@@ -7246,8 +8250,11 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7246,8 +8267,11 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
              case GE_BOUNDINGBOX: s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu); break;
              case GE_CALL:
                  if (s_sp<(int)(sizeof(s_stack_pc)/sizeof(s_stack_pc[0]))) {
@@ -1597,7 +1614,7 @@ index daf2aead..e639b37d 100644
                  }
                  break;
              case GE_RET:
-@@ -7558,3 +8565,1317 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
+@@ -7558,3 +8582,1317 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
      return !ge_vram_cli_bad_read;
  }
  #endif /* SR_GE_VRAM_DECODER_CLI */
