@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..ee5e069e 100644
+index a8181551..0508769e 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
 @@ -17,19 +17,24 @@
@@ -40,7 +40,7 @@ index a8181551..ee5e069e 100644
                         z = stencil test (32768: the constant stencil), w = stencil ops |
                         alpha write mask<<24 */
      vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
-@@ -136,23 +141,128 @@ int quant_alpha(int a, int fbfmt) {
+@@ -136,23 +141,156 @@ int quant_alpha(int a, int fbfmt) {
      return a;
  }
  
@@ -66,11 +66,39 @@ index a8181551..ee5e069e 100644
 + * one comparison per pixel instead of a branch on the function */
 +const int k_afunc = (k_cfg >> 3) & 7;
 +
++/* The general pipelines' (k_cfg -1) per-draw word, pc.dith.w (ge_gpu.c gen_ctl): bits 0-3 the colour write mask (Vulkan's
++ * R 1, G 2, B 4, A 8), bits 4-8 the logic op + 1 (Vulkan's order, the PSP's), bit 9 a fragment a test drops writes the
++ * destination back (the draw writes no depth: psp.frag's k_keep_dst, per draw), bit 10 this is the destination-reading general
++ * pipeline: the mask and the logic op are applied here, against u_dst */
++const int GEN_KEEP = 512, GEN_DST = 1024;
++/* Vulkan's logic ops on the stored 8-bit values */
++ivec4 logic_op(int op, ivec4 s, ivec4 d) {
++    ivec4 r;
++    if      (op == 0)  r = ivec4(0);
++    else if (op == 1)  r = s & d;
++    else if (op == 2)  r = s & ~d;
++    else if (op == 3)  r = s;
++    else if (op == 4)  r = ~s & d;
++    else if (op == 5)  r = d;
++    else if (op == 6)  r = s ^ d;
++    else if (op == 7)  r = s | d;
++    else if (op == 8)  r = ~(s | d);
++    else if (op == 9)  r = ~(s ^ d);
++    else if (op == 10) r = ~d;
++    else if (op == 11) r = s | ~d;
++    else if (op == 12) r = ~s;
++    else if (op == 13) r = ~s | d;
++    else if (op == 14) r = ~(s & d);
++    else               r = ivec4(255);
++    return r & 255;
++}
++
  void main() {
 -    int flags = pc.cfg.x >> 8;
 +    bool k_uvnorm = k_tnl && k_cfg >= 0 && ((k_cfg >> 8) & 1) != 0 && ((k_cfg >> 8) & (32 | 16384 | (7 << 17))) == 0;
 +    bool k_aspec = k_cfg >= 0 && (k_cfg & 64) != 0;
 +    bool k_afull = k_aspec && (k_cfg & 128) != 0;
++    bool keep = k_keep_dst || (k_cfg < 0 && (pc.dith.w & GEN_KEEP) != 0);
 +    const int cfgx = k_cfg >= 0 ? k_cfg : pc.cfg.x;
 +    int flags = cfgx >> 8;
 +    if (k_simple) {   /* (dev) the least shading with the same fragments kept: the alpha test still drops them */
@@ -82,7 +110,7 @@ index a8181551..ee5e069e 100644
 +            bool pass = afunc == 0 ? false : afunc == 2 ? av == aref : afunc == 3 ? av != aref : afunc == 4 ? av < aref
 +                      : afunc == 5 ? av <= aref : afunc == 6 ? av > aref : av >= aref;
 +            if (!pass) {
-+                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (keep) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
 +                if (k_can_discard) discard;
 +            }
 +        }
@@ -143,7 +171,7 @@ index a8181551..ee5e069e 100644
 +            else if (afunc == 6) pass = (av >  aref);
 +            else                 pass = (av >= aref);
 +            if (!pass) {
-+                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (keep) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
 +                if (k_can_discard) discard;
 +            }
 +        }
@@ -180,7 +208,7 @@ index a8181551..ee5e069e 100644
      vec4 col = v;
  
      if ((flags & 32) == 0) {
-@@ -173,14 +283,14 @@ void main() {
+@@ -173,14 +311,14 @@ void main() {
               * u = 1.0 a few ulps below it (lavapipe does at the half-scale case's first
               * pixel), and floor then takes the texel before. The rounding moves only values
               * within 1/8192 of that lattice, far below the 1/16 weight step. */
@@ -200,7 +228,7 @@ index a8181551..ee5e069e 100644
              /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
               * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
               * own texel lattice, so nearest keeps the copy's detail and linear steps in
-@@ -188,8 +298,7 @@ void main() {
+@@ -188,8 +326,7 @@ void main() {
               * the bits clear, as for every guest texture and render target, nothing changes. */
              int tscale = ((flags >> 17) & 7) + 1;
              if (tscale > 1) uv *= float(tscale);
@@ -210,7 +238,7 @@ index a8181551..ee5e069e 100644
              if (tscale > 1) uv /= float(tscale);
              uv += pc.texsize.zw;
              vec4 t;
-@@ -205,9 +314,9 @@ void main() {
+@@ -205,9 +342,9 @@ void main() {
                  int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
                  int detail16 = int(pc.fogcol.a);
                  if ((lcfg & 1) != 0) {
@@ -222,7 +250,7 @@ index a8181551..ee5e069e 100644
                      vec2 dx = (duv_dx - u0 * drw_dx) / rw, dy = (duv_dy - u0 * drw_dy) / rw;
                      detail16 += lod_log16(sqrt(max(dot(dx, dx), dot(dy, dy))));
                  }
-@@ -221,16 +330,16 @@ void main() {
+@@ -221,16 +358,16 @@ void main() {
                      if (lod == 0.0) lod = 0.25;
                  }
                  t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
@@ -242,7 +270,7 @@ index a8181551..ee5e069e 100644
              bool rgba  = (flags & 2) != 0;
              float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
              vec3 rgb; float al;
-@@ -255,11 +364,11 @@ void main() {
+@@ -255,11 +392,11 @@ void main() {
          }
  
          /* Alpha test (func order matches ge.c alpha_test). */
@@ -258,13 +286,13 @@ index a8181551..ee5e069e 100644
              bool pass;
              if      (afunc == 0) pass = false;
              else if (afunc == 2) pass = (av == aref);
-@@ -268,7 +377,22 @@ void main() {
+@@ -268,7 +405,22 @@ void main() {
              else if (afunc == 5) pass = (av <= aref);
              else if (afunc == 6) pass = (av >  aref);
              else                 pass = (av >= aref);
 -            if (!pass) discard;
 +            if (!pass) {
-+                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (keep) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
 +                if (k_can_discard) discard;
 +            }
 +        }
@@ -276,13 +304,13 @@ index a8181551..ee5e069e 100644
 +            bool eq = (cv & m) == (pc.dith[1] & m);
 +            int cf = pc.dith[0];
 +            if (cf == 0 || (cf == 2 && !eq) || (cf == 3 && eq)) {
-+                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (keep) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
 +                if (k_can_discard) discard;
 +            }
          }
  
          if ((flags & 8) != 0) {
-@@ -290,11 +414,12 @@ void main() {
+@@ -290,11 +442,12 @@ void main() {
       * as in ge.c stencil_test_pass(). A failing pixel keeps its colour and takes the
       * stencil-fail op; a passing one carries the depth-pass op's value to the store.
       * The depth-fail op is KEEP (ge_gpu.c), so the pipeline depth test discards. */
@@ -296,19 +324,19 @@ index a8181551..ee5e069e 100644
          if (fbfmt == 0) spx.a = 0;   /* a 565 pixel's stencil reads 0 (ge.c, PSP-GE-RASTER-001) */
          int smask = (pc.bl.z >> 16) & 0xFF, sref = (pc.bl.z >> 8) & 0xFF;
          int ref = sref & smask, val = spx.a & smask, sfunc = pc.bl.z & 7;
-@@ -308,7 +433,10 @@ void main() {
+@@ -308,7 +461,10 @@ void main() {
          else if (sfunc == 6) pass = ref >  val;
          else                 pass = ref >= val;
          if (!pass) {
 -            if ((pc.bl.w & 7) == 0) discard;
 +            if ((pc.bl.w & 7) == 0) {
-+                if (k_keep_dst) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
++                if (keep) { o_color = subpassLoad(u_dst); o_color1 = vec4(0.0); return; }
 +                if (k_can_discard) discard;
 +            }
              stencil_fail = true;
              col = vec4(spx);
              stencil = stencil_op(pc.bl.w & 7, spx.a, sref, fbfmt);
-@@ -321,7 +449,7 @@ void main() {
+@@ -321,7 +477,7 @@ void main() {
       * integer math identical to ge.c blend_chan(). Runs BEFORE dither/quantization so
       * the 16-bit lattice snap applies to the blend RESULT, like the hardware store. */
      if ((flags & 4096) != 0 && !stencil_fail) {
@@ -317,7 +345,7 @@ index a8181551..ee5e069e 100644
          if (fbfmt == 0) dpx.a = 0;   /* blending reads a 565 pixel's alpha as 0 (ge.c read_fb_px) */
          ivec3 s   = ivec3(col.rgb + 0.5);
          int   sa  = int(col.a + 0.5);
-@@ -344,8 +472,8 @@ void main() {
+@@ -344,8 +500,8 @@ void main() {
       * framebuffer pixel position (ge.c compose_px_rgba) — divide the device coordinate
       * by the render scale so upscaled rendering keeps the native pattern. Applies in
       * clear mode too, and post-blend when shader blending is active (hardware order). */
@@ -328,7 +356,7 @@ index a8181551..ee5e069e 100644
          int row = pc.dith[fc.y & 3];
          int dv = (row >> ((fc.x & 3) * 8)) & 0xFF;
          if (dv >= 128) dv -= 256;           /* sign-extend packed s8 */
-@@ -357,18 +485,18 @@ void main() {
+@@ -357,18 +513,18 @@ void main() {
       * replication — identical to ge.c pack_fb + unpack_color, so the RGBA8 image and
       * guest VRAM stay bit-identical across arbitrarily many frames. The host twin's full
       * colour (65536) keeps the colour and snaps only the alpha, which holds the stencil. */
@@ -354,9 +382,17 @@ index a8181551..ee5e069e 100644
      }
  
      /* The stored stencil is the op's value on the native lattice, under the alpha write
-@@ -384,4 +512,5 @@ void main() {
+@@ -384,4 +540,13 @@ void main() {
      if ((flags & 32768) != 0) col.a = float(pc.bl.z & 0xFF);
  
      o_color = col * (1.0 / 255.0);
 +    o_color1 = vec4(src_alpha * (1.0 / 255.0));
++    if (k_cfg < 0 && (pc.dith.w & GEN_DST) != 0) {   /* the general pipeline's mask and logic op, after everything else */
++        const vec4 dst = subpassLoad(u_dst);
++        const int lop = (pc.dith.w >> 4) & 31;
++        if (lop != 0) o_color = vec4(logic_op(lop - 1, ivec4(clamp(o_color, 0.0, 1.0) * 255.0 + 0.5), ivec4(dst * 255.0 + 0.5))) * (1.0 / 255.0);
++        const int cm = pc.dith.w & 15;
++        o_color = vec4((cm & 1) != 0 ? o_color.r : dst.r, (cm & 2) != 0 ? o_color.g : dst.g,
++                       (cm & 4) != 0 ? o_color.b : dst.b, (cm & 8) != 0 ? o_color.a : dst.a);
++    }
  }

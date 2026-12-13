@@ -1,0 +1,58 @@
+diff --git a/src/rt/gpu_sdl3vk/shader_manifest.json b/src/rt/gpu_sdl3vk/shader_manifest.json
+index 284ab45c..5b4463b8 100644
+--- a/src/rt/gpu_sdl3vk/shader_manifest.json
++++ b/src/rt/gpu_sdl3vk/shader_manifest.json
+@@ -1,39 +1,39 @@
+ {
+   "compiler": {
+-    "name": "glslc.exe",
++    "name": "glslc",
+     "options": [
+       "--target-env=vulkan1.1"
+     ],
+     "target_environment": "vulkan1.1",
+-    "version": "shaderc v2026.4 v2026.4\nspirv-tools v2026.4 v2022.4-1347-gef96ed76\nglslang 11.1.0-1566-ge1b562a8\n\nTarget: SPIR-V 1.0"
++    "version": "2026.4\n1:1.4.363.0\n1:1.4.363.0\n\nTarget: SPIR-V 1.0"
+   },
+   "schema_version": 1,
+   "shaders": [
+     {
+       "embedded": "psp_vert.inc",
+-      "embedded_sha256": "52bedcef06b4eb86f8bbf02f26aeafa4efffd719aa9cbbe0f1643b21c9583944",
++      "embedded_sha256": "bddad9e24ee7c752e8a575bbed3bddc54552b225674634f74298f3759ff28916",
+       "source": "shaders/psp.vert",
+-      "source_sha256": "85c46c9d0a66da92f8cda97c7bc4a293e983718a0e884fc760c95bf6582f2c41",
+-      "spirv_bytes": 1940,
+-      "spirv_sha256": "07291398f54c27b09e628d0581955dc4c2f976f35559df529b0f014cad58a3bf",
++      "source_sha256": "82315681b30dfd5b47594bf8a471ccb3e807007f26f810539ca8b5cbf886844b",
++      "spirv_bytes": 3076,
++      "spirv_sha256": "e1e8a3db0372b28b40cb2376ee58f2df24a4bbb7def9fd4a4233381ddf590de4",
+       "stage": "vert"
+     },
+     {
+       "embedded": "psp_frag.inc",
+-      "embedded_sha256": "2ec844b12bca1e428173038fb742132dd7b7c13ea5afb6457ea8d9ec6a4c39a9",
++      "embedded_sha256": "de9e8efd941db25177759e56e3bdb3b3098e5cbc6ca549fcfa59ae2d5817780b",
+       "source": "shaders/psp.frag",
+-      "source_sha256": "135f7d908cca971ccf4493c3d5d22dd51492c323ac02d5a0562f71cf2894cda0",
+-      "spirv_bytes": 35408,
+-      "spirv_sha256": "4c4b160805e64c10fcd49f53a31d40523cd71606ea2ebd1070da26973c16dc6e",
++      "source_sha256": "8ccb6616ffe56e36c1df6091f5211667104da788f4353402eec5580efba7b494",
++      "spirv_bytes": 54228,
++      "spirv_sha256": "9e4b6aefe05136f1b5736910589b03389400f0003db2115f3695f007d9b9e380",
+       "stage": "frag"
+     },
+     {
+       "embedded": "psp_tnl_vert.inc",
+-      "embedded_sha256": "400bf51cb15cc92cbc063cd7af8f09599d5f9f45403f4d5f84f7a729ca4a13c3",
++      "embedded_sha256": "1617c95cf3ec7643baa656ac4321b3a6e2d9e9687e6805d93211b35b3c7f8239",
+       "source": "shaders/psp_tnl.vert",
+-      "source_sha256": "fd36683226295712d127f660d640f5600bea4067e638583ff73d1e9e3b000120",
+-      "spirv_bytes": 74668,
+-      "spirv_sha256": "af506d243c856101869fbab71d80854b81fb1b9a21d767bdcd86b5a4c8d92d7e",
++      "source_sha256": "29d2cb76f4a63e1edb251f33ca2740ecd5c45f0637cafaf6d0b94ce28f74c78f",
++      "spirv_bytes": 81556,
++      "spirv_sha256": "9703f4bc8542b8ea5ae29ef1d3a4c7f384fa011e1b17400a0aec80dcf9a7e268",
+       "stage": "vert"
+     },
+     {

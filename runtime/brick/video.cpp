@@ -157,8 +157,27 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			orderFeatures.rasterizationOrderDepthAttachmentAccess = false;
 			orderFeatures.rasterizationOrderStencilAttachmentAccess = false;
 		}
+		// (the PSP SDK) depth test, depth write, depth function and culling set per draw: the GE's renderer's general pipelines, made
+		// before the game starts, draw every state with them while a state's own pipeline is compiled in the background
+		bool dynamicState = false;
+		for (const vk::ExtensionProperties& e : physicalDevice.enumerateDeviceExtensionProperties())
+			if (std::string(e.extensionName.data()) == VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)
+				dynamicState = true;
+		vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT dynamicFeatures;
+		if (dynamicState)
+		{
+			vk::PhysicalDeviceFeatures2 query;
+			query.pNext = &dynamicFeatures;
+			physicalDevice.getFeatures2(&query);
+			dynamicState = dynamicFeatures.extendedDynamicState;
+		}
+		if (!dynamicState)
+		{
+			error = "Vulkan: the GPU has no extended dynamic state";
+			return false;
+		}
 		const char *extensions[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-				VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME };
+				VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME };
 		// (the PSP SDK) dual-source blending where the GPU has it: the GE's renderer blends the PSP's constant stencils and 16-bit
 		// targets in fixed function with it (patches/nakagawa/0005)
 		vk::PhysicalDeviceFeatures features;
@@ -178,9 +197,14 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 		dualSrc = features.dualSrcBlend;
 		rasterOrder = rasterOrderable;
 		vk::DeviceCreateInfo deviceInfo(vk::DeviceCreateFlags(), queueInfo, nullptr,
-				vk::ArrayProxyNoTemporaries<const char *const>(rasterOrderable ? 3u : 2u, extensions), &features);
+				vk::ArrayProxyNoTemporaries<const char *const>(rasterOrderable ? 4u : 3u, extensions), &features);
+		dynamicFeatures.pNext = nullptr;
+		deviceInfo.pNext = &dynamicFeatures;
 		if (rasterOrderable)
-			deviceInfo.pNext = &orderFeatures;
+		{
+			orderFeatures.pNext = nullptr;
+			dynamicFeatures.pNext = &orderFeatures;
+		}
 		device = physicalDevice.createDeviceUnique(deviceInfo);
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 		if (!brick_vk_load((void *)(VkInstance)*instance, (void *)(VkDevice)*device, (void *)getInstanceProcAddr))

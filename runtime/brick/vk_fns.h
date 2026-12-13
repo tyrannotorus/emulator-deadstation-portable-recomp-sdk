@@ -24,6 +24,7 @@ extern "C" {
 	X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) \
 	X(vkCmdDrawIndexed) X(vkCmdEndQuery) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdPushConstants) X(vkCmdResetQueryPool) \
 	X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetViewport) X(vkCmdWriteTimestamp) X(vkCreateBuffer) \
+	X(vkCmdSetCullModeEXT) X(vkCmdSetDepthCompareOpEXT) X(vkCmdSetDepthTestEnableEXT) X(vkCmdSetDepthWriteEnableEXT) \
 	X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateFence) \
 	X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreatePipelineCache) \
 	X(vkCreatePipelineLayout) X(vkCreateQueryPool) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) \

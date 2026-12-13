@@ -162,6 +162,11 @@ static void cfg_value(const char *dir, const char *key, char *out, size_t size)
 	fclose(f);
 }
 
+/* the states the module's game draws, as recorded (pipelines.bin beside the module, if it ships one): the GE's renderer compiles
+ * their pipelines before the game starts (ge_gpu.c) */
+static char s_pipeline_list[PATH_MAX + 32];
+const char *sdk_pipeline_list(void) { return s_pipeline_list[0] ? s_pipeline_list : NULL; }
+
 int __wrap_main(int argc, char **argv)
 {
 	/* not started by Deadstation (a dev run with Nakagawa's own arguments): its main as it is */
@@ -175,6 +180,11 @@ int __wrap_main(int argc, char **argv)
 		*slash = '\0';
 	else
 		snprintf(dir, sizeof(dir), ".");
+	{   /* absolute: the working folder changes below */
+		char abs[PATH_MAX];
+		if (realpath(dir, abs) != NULL)
+			snprintf(s_pipeline_list, sizeof(s_pipeline_list), "%s/pipelines.bin", abs);
+	}
 	char id[128], image[256], entry[64];
 	cfg_value(dir, "id", id, sizeof(id));
 	cfg_value(dir, "image", image, sizeof(image));
