@@ -474,10 +474,8 @@ void Panel::drain()
 	changed.wait(lock, [this] { return shownCount == queuedCount; });
 }
 
-extern "C" void brick_affinity(int core);
 void Panel::showLoop()
 {
-	brick_affinity(0);
 	pthread_setname_np(pthread_self(), "ds-panel");
 	std::unique_lock<std::mutex> lock(mutex);
 	while (true)
@@ -695,7 +693,7 @@ void Panel::restoreMode()
 	fb_var_screeninfo v = var;
 	// one of NextUI's own two pages on the screen (Deadstation Portable's menu over the game, on an H700): it stays up as the game
 	// ends under it, rather than the page found at the start, which held the menu's picture before (the Brick's menu is in pages
-	// of its own: as before)
+	// of its own)
 	fb_var_screeninfo now{};
 	if (ioctl(fd, FBIOGET_VSCREENINFO, &now) == 0 && now.yres == var.yres && now.yoffset < NextUiPages * var.yres
 			&& now.yoffset + var.yres <= var.yres_virtual)

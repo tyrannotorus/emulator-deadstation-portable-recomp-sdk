@@ -59,7 +59,7 @@ static int s_owed;   /* runs' ends and presents posted to the renderer, not yet 
 static pthread_mutex_t s_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_work = PTHREAD_COND_INITIALIZER, s_done = PTHREAD_COND_INITIALIZER;
 static pthread_t s_thread;
-static int s_started, s_on = -1;
+static int s_started;
 static __thread int s_is_worker;
 static void (*s_present)(uint32_t fb, int fmt, uint32_t stride);
 
@@ -67,15 +67,8 @@ static void (*s_present)(uint32_t fb, int fmt, uint32_t stride);
 static uint32_t s_dlo[DIRTY_RANGES], s_dhi[DIRTY_RANGES];
 static int s_ndirty;
 
-int ge_worker_on(void)
-{
-	if (s_on < 0) {
-		const char *e = getenv("DSP_GE_SYNC");
-		s_on = !(e && e[0] == '1');
-		fprintf(stderr, "ge worker: %s\n", s_on ? "display lists on their own thread, beside the game" : "off (DSP_GE_SYNC=1)");
-	}
-	return s_on;
-}
+/* the display lists always run on the worker, beside the game */
+int ge_worker_on(void) { return 1; }
 
 int ge_worker_is_self(void) { return s_is_worker; }
 
@@ -145,13 +138,10 @@ static void owe(void)
 	pthread_mutex_unlock(&s_m);
 }
 
-void brick_affinity(int core) __attribute__((weak));
 static void *worker(void *arg)
 {
 	(void)arg;
 	s_is_worker = 1;
-	if (brick_affinity)
-		brick_affinity(1);	/* the GE's display-list thread: core 1 (brick/affinity.c) */
 	const char *tm = getenv("DSP_HLETIME");
 	const int timing = tm && tm[0] == '1';
 	uint64_t t_last = wnow(), busy = 0, idle = 0, presents = 0, runs = 0, commands = 0, prims = 0, dev0[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };

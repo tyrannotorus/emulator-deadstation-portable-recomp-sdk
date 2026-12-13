@@ -176,26 +176,6 @@ static void iotrace_install(void)
 	fprintf(stderr, "IOTRACE: on\n");
 }
 
-/* (dev experiment) DSP_FTZ=1: the host's flush-to-zero and denormals-are-zero on for the run (new guest threads inherit it) */
-static void ftz_experiment(void)
-{
-	const char *on = getenv("DSP_FTZ");
-	if (!on || on[0] != '1')
-		return;
-#if defined(__x86_64__)
-	uint32_t m;
-	__asm__ __volatile__("stmxcsr %0" : "=m"(m));
-	m |= 0x8040u;
-	__asm__ __volatile__("ldmxcsr %0" : : "m"(m));
-#elif defined(__aarch64__)
-	uint64_t f;
-	__asm__ __volatile__("mrs %0, fpcr" : "=r"(f));
-	f |= 1ull << 24;
-	__asm__ __volatile__("msr fpcr, %0" : : "r"(f));
-#endif
-	fprintf(stderr, "DSP_FTZ: flush-to-zero on\n");
-}
-
 /* sceKernelLoadModule(path, flags, option) on a PARAM.SFO: -1, as PPSSPP answers. Some games load their save's PARAM.SFO as a
  * module and go on by the error; given a module uid they read garbage. Other files go to the runtime's own handler. */
 static HleFn s_load_module;
@@ -242,7 +222,6 @@ void sr_hle_register_sdk(void)
 #define DISPLAY_SET(i, nid) \
 	{ HleEntry *e = hle_find(nid); if (e && e->fn) { s_display_fn[i] = e->fn; e->fn = display_poll_##i; } }
 	DISPLAY_CALLS(DISPLAY_SET)
-	ftz_experiment();
 	iotrace_install();
 	HleEntry *lm = hle_find(0x977de386u);
 	if (lm && lm->fn) {

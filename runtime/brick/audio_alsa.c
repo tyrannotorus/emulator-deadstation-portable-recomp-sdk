@@ -19,8 +19,8 @@
 #define RING (65536 * 4)			/* frames a ring holds (as audio_sdl3.c's ceiling) */
 /* The fill a ring reports to the guest is net of this many frames. A blocking output returns to the guest once its ring holds two of
  * its blocks or less, and its thread runs again only at a scheduler boundary: with the game's logic busy a whole frame or more, a
- * ring holding two blocks of 768 drained below a period before the next block came, and played a gap of silence some 25 times in
- * 5 s (a crackle all through play). Two periods more in every ring: some 23 ms of latency more. */
+ * ring holding two blocks of 768 drained below a period before the next block came: a gap of silence. Two periods more in every
+ * ring (about 23 ms more latency). */
 #define RESERVE (PERIOD * 2)
 
 typedef struct {
@@ -49,10 +49,8 @@ static int16_t scale(int16_t s, int vol)
 	return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
 }
 
-void brick_affinity(int core);
 static void *mixer(void *arg)
 {
-	brick_affinity(0);
 	(void)arg;
 	int32_t acc[PERIOD * 2];
 	int16_t out[PERIOD * 2];

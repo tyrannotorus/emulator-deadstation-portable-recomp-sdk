@@ -157,8 +157,8 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			orderFeatures.rasterizationOrderDepthAttachmentAccess = false;
 			orderFeatures.rasterizationOrderStencilAttachmentAccess = false;
 		}
-		// (the PSP SDK) depth test, depth write, depth function and culling set per draw: the GE's renderer's general pipelines, made
-		// before the game starts, draw every state with them while a state's own pipeline is compiled in the background
+		// (the PSP SDK) depth test, depth write, depth function and culling set per draw: dynamic state in the GE's renderer's fixed
+		// pipeline set
 		bool dynamicState = false;
 		for (const vk::ExtensionProperties& e : physicalDevice.enumerateDeviceExtensionProperties())
 			if (std::string(e.extensionName.data()) == VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)
@@ -177,7 +177,7 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			return false;
 		}
 		// (the PSP SDK) 16-bit arithmetic and 16-bit shader inputs and outputs: the GE's renderer draws its pixels in half precision
-		// (psp.frag's native path; a Mali-G31 runs relaxed-precision code at 32 bits). The GE8300 and the RG40XXH's Mali have both.
+		// (a Mali-G31 runs relaxed-precision code at 32 bits)
 		bool float16 = false;
 		for (const vk::ExtensionProperties& e : physicalDevice.enumerateDeviceExtensionProperties())
 			if (std::string(e.extensionName.data()) == VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)
@@ -336,23 +336,6 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			device->bindBufferMemory(*p.staging, *p.stagingMemory, 0);
 			p.mapped = (uint8_t *)device->mapMemory(*p.stagingMemory, 0, stagingSize);
 		}
-		if (const char *e = getenv("DSP_PRESENT_PRIVATE"); e != nullptr && !layered)
-		{
-			const bool linear = e[0] == '2';
-			devImage = device->createImageUnique(vk::ImageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, Panel::format(),
-					vk::Extent3D(extent.width, extent.height, 1), 1, 1, vk::SampleCountFlagBits::e1,
-					linear ? vk::ImageTiling::eLinear : vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eColorAttachment));
-			const vk::MemoryRequirements req = device->getImageMemoryRequirements(*devImage);
-			devMemory = device->allocateMemoryUnique(vk::MemoryAllocateInfo(req.size, memoryType(req.memoryTypeBits,
-					vk::MemoryPropertyFlagBits::eDeviceLocal)));
-			device->bindImageMemory(*devImage, *devMemory, 0);
-			devView = device->createImageViewUnique(vk::ImageViewCreateInfo(vk::ImageViewCreateFlags(), *devImage, vk::ImageViewType::e2D,
-					Panel::format(), vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)));
-			const vk::ImageView v = *devView;
-			devFramebuffer = device->createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *renderPass, v,
-					extent.width, extent.height, 1));
-			DS_LOG("video: (dev) the present into a %s image of its own, %llu bytes", linear ? "linear" : "optimal", (unsigned long long)req.size);
-		}
 		texturesMade = false;
 		makeTextures(lastFormat);
 		next = 0;
@@ -440,10 +423,8 @@ void Video::submitNow(const SubmitJob& job)
 	submitting += took;
 }
 
-extern "C" void brick_affinity(int core);
 void Video::submitLoop()
 {
-	brick_affinity(0);
 	for (;;)
 	{
 		SubmitJob job;
@@ -639,26 +620,12 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 	if (timed)
 		cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, i * 3 + 1);
 	const vk::ClearValue clears[2] = { vk::ClearColorValue(), vk::ClearDepthStencilValue(1.f, 0) };
-	static const bool dev_nopresent = getenv("DSP_NOPRESENT") != nullptr;   // (dev) the page not drawn: the present's GPU cost
-	if (dev_nopresent && layer == nullptr && external != nullptr)
-	{
-		cmd.end();
-		if (before)
-		{
-			const vk::CommandBuffer both[2] = { before, cmd };
-			submit(both, 2, *p.fence, (int)i);
-		}
-		else
-			submit(&cmd, 1, *p.fence, (int)i);
-		return *p.fence;
-	}
-	cmd.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, devFramebuffer && external != nullptr ? *devFramebuffer : *p.framebuffer,
+	cmd.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *p.framebuffer,
 			vk::Rect2D({ 0, 0 }, extent), layered ? 2u : 0u, clears),
 			vk::SubpassContents::eInline);
 	const bool whole = picture.extent.width == 0 || picture.extent.height == 0;
 	const vk::Rect2D r = whole ? vk::Rect2D({ 0, 0 }, extent) : picture;
-	// (a part of an image the picture's own size: pixel for pixel, each page pixel its texel, 2-3 ms of this GPU's on every frame
-	// otherwise)
+	// (a part of an image the picture's own size: pixel for pixel, each page pixel its texel, no filtering)
 	const bool exact = external != nullptr && width == r.extent.width && height == r.extent.height &&
 			external->x + width <= external->imageWidth && external->y + height <= external->imageHeight;
 	cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, exact ? *exactPipeline : *pipeline);
@@ -671,9 +638,6 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 		}
 		cmd.setViewport(0, vk::Viewport((float)r.offset.x, (float)r.offset.y, (float)r.extent.width, (float)r.extent.height, 0.f, 1.f));
 		cmd.setScissor(0, r);
-		static const bool dev_tiny = getenv("DSP_PRESENT_TINY") != nullptr;   // (dev) one pixel drawn, the page still stored
-		if (dev_tiny)
-			cmd.setScissor(0, vk::Rect2D({ 0, 0 }, { 1, 1 }));
 	}
 	cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, set, nullptr);
 	if (exact)

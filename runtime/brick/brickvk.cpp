@@ -86,13 +86,8 @@ extern "C" int brick_video_init(void)
 	}
 	// the panel as near the PSP's rate as it goes (the Brick's: 788 lines a frame, about 59.93 Hz; an H700's: its dots a line,
 	// within 1%); the game keeps its own clock (59.94), and when two frames already wait the next is given up rather than holding
-	// the game. Restored at exit (Panel::term), and by Deadstation Portable's launch.sh should the module crash. DSP_PANEL_LINES
-	// (dev): another frame length on the Brick.
-	{
-		const char *e = getenv("DSP_PANEL_LINES");
-		const uint32_t lines = e ? (uint32_t)atoi(e) : 788u;
-		video.panel().matchRate(lines >= 784u && lines <= 790u ? lines : 788u);
-	}
+	// the game. Restored at exit (Panel::term), and by Deadstation Portable's launch.sh should the module crash.
+	video.panel().matchRate(788u);
 	// the screen's submissions on their own thread (the driver's kernel calls off the GE's); the GE's submissions drain these
 	// first (brick_submit_drain), so the queue keeps their order
 	video.setAsyncSubmit(true);
@@ -164,8 +159,7 @@ extern "C" int brick_dual_src_blend(void)
 // the device has depth clamp on (patches/nakagawa/0010)
 extern "C" int brick_depth_clamp(void)
 {
-	static const bool off = getenv("DSP_NO_DEPTHCLAMP") != nullptr;	// (dev) for comparing its GPU cost
-	return !off && video.ready() && video.depthClampOn();
+	return video.ready() && video.depthClampOn();
 }
 
 // the device has raster-order colour attachment access on (patches/nakagawa/0009)
@@ -190,9 +184,8 @@ extern "C" int sdl3vk_get_vk(Sdl3VkInfo *out)
 	return 1;
 }
 
-// the GE's frame: its image (in TRANSFER_SRC_OPTIMAL, its writes submitted before this), srcw x srch of it shown
 // the GE's shown picture, the top-left srcw x srch of its imgw x imgh image, drawn into the page from the image itself: in
-// SHADER_READ_ONLY_OPTIMAL (where its render pass leaves it: no transition, which on this GPU costs a pass over the image),
+// SHADER_READ_ONLY_OPTIMAL (where its render pass leaves it: no transition),
 // the GE's barrier before it on this queue (sdl3vk.h). The GE draws that image again only after this page's draw is queued (the
 // page is taken here, before the renderer goes on), and its next render pass's barrier waits for the draw's reads.
 extern "C" int sdl3vk_present_view_ex(void *vk_view, int imgw, int imgh, int srcw, int srch)

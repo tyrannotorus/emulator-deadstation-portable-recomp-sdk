@@ -1,8 +1,8 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..a451c468 100644
+index a8181551..e14529a0 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
-@@ -1,108 +1,109 @@
+@@ -1,108 +1,107 @@
  #version 450
 +#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 +#extension GL_EXT_shader_16bit_storage : require
@@ -40,10 +40,9 @@ index a8181551..a451c468 100644
 + * the PSP's rules from its state, the destination read in raster order; without a depth write, a dropped fragment writes the
 + * destination back (no discard: the GE8300, ge_gpu.c's fixed set).
 + * Specialization constants: k_discard (a test can drop a fragment), k_tnl (psp_tnl.vert's inputs), k_dst, k_src1 (output 1
-+ * blended), k_fold (the blend's factors folded here), k_aout (what output 0's alpha carries), k_general (the colour's general form),
-+ * k_simple (dev): all known from the
-+ * pipeline's place in ge_gpu.c's fixed set, so each pipeline's shader does only its own part (a Mali-G31 pays every
-+ * instruction of every fragment: the general forms in every pipeline cost the RG40XXH twice the fragment cycles). */
++ * blended), k_fold (the blend's factors folded here), k_aout (what output 0's alpha carries), k_general (the colour's general form):
++ * all known from the pipeline's place in ge_gpu.c's fixed set, so each pipeline's shader does only its own part (a Mali-G31 pays for
++ * every instruction of every fragment). */
 +precision highp float;
 +precision highp int;
 +/* Colours in half precision (mediump: the vertex colours, the texel, the native path's colour arithmetic, the outputs): they are
@@ -137,7 +136,6 @@ index a8181551..a451c468 100644
 -    return float((v << (8 - bits)) | (v >> (2 * bits - 8)));
 -}
 +layout(constant_id = 0) const bool k_discard = true;
-+layout(constant_id = 2) const bool k_simple = false;
 +layout(constant_id = 3) const bool k_tnl = false;
 +layout(constant_id = 5) const bool k_dst = false;
 +/* the pipeline blends with output 1 (dual source): written only there */
@@ -201,7 +199,7 @@ index a8181551..a451c468 100644
  int stencil_op(int op, int old, int ref, int fbfmt) {
      switch (op & 7) {
          case 0: return old;
-@@ -121,267 +122,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
+@@ -121,267 +120,206 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
          default: return old;
      }
  }
@@ -288,9 +286,7 @@ index a8181551..a451c468 100644
 +        const f16vec4 v = v_color;
 +        const f16vec4 t = f16vec4(texel());
 +        f16vec4 c;
-+        if (k_simple) {   /* (dev, DSP_SIMPLE_FRAG) the texture times the colour: the arithmetic's own cost by its absence */
-+            c = v * t;
-+        } else if (!k_general) {   /* the fast form, nearly every draw's */
++        if (!k_general) {   /* the fast form, nearly every draw's */
 +            c = clamp(v * t * f16vec4(h2(pc.texenv.x), h2(pc.texenv.y)), float16_t(0.0), float16_t(1.0));
 +        } else {
 +            const vec4 vf = vec4(v), tf = vec4(t), fw = intBitsToFloat(pc.dith);
@@ -376,7 +372,7 @@ index a8181551..a451c468 100644
 -                 * sampler on it while nearest mipmap mode stays on level 0. */
 -                int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
 +            uv = k_tnl ? v_uv : uv2d();
-+            if (!k_simple && (flags & F_LODFRAG) != 0) {
++            if ((flags & F_LODFRAG) != 0) {
 +                /* the PSP's level of detail per fragment: automatic (the footprint in level-0 texels) or slope mode */
 +                const float sc = max(intBitsToFloat(pc.bl.y), 1.0);
 +                const int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
@@ -456,8 +452,7 @@ index a8181551..a451c468 100644
 -            if (!pass) discard;
 +            const int tf = pc.cfg.x & 7;
 +            const bool rgba = (flags & F_RGBA) != 0;
-+            if (k_simple) { rgb *= t.rgb; a *= t.a; }
-+            else if (tf == 1) { rgb = rgba ? mix(rgb, t.rgb, t.a) : t.rgb; }                       /* decal */
++            if (tf == 1) { rgb = rgba ? mix(rgb, t.rgb, t.a) : t.rgb; }                       /* decal */
 +            else if (tf == 2) { rgb = mix(rgb, pc.texenv.rgb, t.rgb); if (rgba) a *= t.a; }       /* blend */
 +            else if (tf == 3) { rgb = t.rgb; if (rgba) a = t.a; }                                  /* replace */
 +            else if (tf >= 4) { rgb += t.rgb; if (rgba) a *= t.a; }                                /* add */
@@ -489,7 +484,7 @@ index a8181551..a451c468 100644
 -        /* doubled-src-alpha blend factors folded into the source color */
 -        if ((flags & 128) != 0) col.rgb *= clamp(col.a * 2.0, 0.0, 255.0) * (1.0 / 255.0);
 -        if ((flags & 256) != 0) col.rgb *= clamp(255.0 - col.a * 2.0, 0.0, 255.0) * (1.0 / 255.0);
-+        if (!k_simple && (flags & F_FOG) != 0) rgb = mix(pc.fogcol.rgb, rgb, clamp(v_fog, 0.0, 1.0));
++        if ((flags & F_FOG) != 0) rgb = mix(pc.fogcol.rgb, rgb, clamp(v_fog, 0.0, 1.0));
      }
  
 -    /* Stencil test against the destination stencil (its alpha), reference OP destination

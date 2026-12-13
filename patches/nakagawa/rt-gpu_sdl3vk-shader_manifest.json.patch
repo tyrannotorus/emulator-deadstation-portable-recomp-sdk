@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shader_manifest.json b/src/rt/gpu_sdl3vk/shader_manifest.json
-index 284ab45c..c9ec18c1 100644
+index 284ab45c..7f3bda13 100644
 --- a/src/rt/gpu_sdl3vk/shader_manifest.json
 +++ b/src/rt/gpu_sdl3vk/shader_manifest.json
 @@ -1,39 +1,39 @@
@@ -32,27 +32,27 @@ index 284ab45c..c9ec18c1 100644
      {
        "embedded": "psp_frag.inc",
 -      "embedded_sha256": "2ec844b12bca1e428173038fb742132dd7b7c13ea5afb6457ea8d9ec6a4c39a9",
-+      "embedded_sha256": "b9342419557a3675569dc5d1ff0c41768d276a35e5195dfef7a94abbbec8b69d",
++      "embedded_sha256": "ba89b9a68394d60d9cf1cc2e32bea7132ce434f1f00fd523f1125ac9d0aa736e",
        "source": "shaders/psp.frag",
 -      "source_sha256": "135f7d908cca971ccf4493c3d5d22dd51492c323ac02d5a0562f71cf2894cda0",
 -      "spirv_bytes": 35408,
 -      "spirv_sha256": "4c4b160805e64c10fcd49f53a31d40523cd71606ea2ebd1070da26973c16dc6e",
-+      "source_sha256": "0a715398f189e66ff312315875be4748dbc6306a5071bb852d05c1c0413c055b",
-+      "spirv_bytes": 36032,
-+      "spirv_sha256": "42a6b6d8b67709023d7509659b51caf07fcd1e22a3370c932308bc5f69b3a0a1",
++      "source_sha256": "5f570f6f53aa69f59ac8bd76d3f08ec6968a17d128e57a1f4dcf10d4211fe132",
++      "spirv_bytes": 35404,
++      "spirv_sha256": "91029e13bc6c6b334555c7fbfaa09582a19236bc094cddf074608bbc52b167fb",
        "stage": "frag"
      },
      {
        "embedded": "psp_tnl_vert.inc",
 -      "embedded_sha256": "400bf51cb15cc92cbc063cd7af8f09599d5f9f45403f4d5f84f7a729ca4a13c3",
-+      "embedded_sha256": "802b9c1ada4fdca004dd12359f9b2b28673558a59138204f9072add62ea3a312",
++      "embedded_sha256": "b06b5cfacac1e8a9ea8b02f45ec6b33bbb14238553be87d7a1bb06bf8c6f5f18",
        "source": "shaders/psp_tnl.vert",
 -      "source_sha256": "fd36683226295712d127f660d640f5600bea4067e638583ff73d1e9e3b000120",
 -      "spirv_bytes": 74668,
 -      "spirv_sha256": "af506d243c856101869fbab71d80854b81fb1b9a21d767bdcd86b5a4c8d92d7e",
-+      "source_sha256": "b0116b290d6c60ce81365222421c7bd072a7c11ae28d1200537bb9b5648192c0",
-+      "spirv_bytes": 19820,
-+      "spirv_sha256": "91e7afbc7588dc186d2dc3f944d678a2dace03d2067641d59f313859ed9884aa",
++      "source_sha256": "1ecfaefcf661efc6dabe23c6a18fa50363c15ef56faa98dc4f41e8a2eb37948d",
++      "spirv_bytes": 19596,
++      "spirv_sha256": "d79e11865f18e19e51b75093093fafa9b4f2a64eee93cae4ba40446a56d2de84",
        "stage": "vert"
      },
      {

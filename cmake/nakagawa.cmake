@@ -101,7 +101,7 @@ function(nakagawa_add_runtime target)
         # (runtime/brick/brickvk.cpp, video.cpp, panel.cpp: fb0's pages)
         list(APPEND _rt "${NK_DIR}/src/rt/gui.c" "${NK_SDK_DIR}/runtime/brick/gui_brick.c" "${NK_SDK_DIR}/runtime/brick/device.c"
                 "${NK_SDK_DIR}/runtime/brick/vk_fns.c" "${NK_SDK_DIR}/runtime/brick/sdl3_shim.c"
-                "${NK_SDK_DIR}/runtime/brick/audio_alsa.c" "${NK_SDK_DIR}/runtime/brick/prof.c" "${NK_SDK_DIR}/runtime/brick/ioctl_count.c" "${NK_SDK_DIR}/runtime/brick/mmap_count.c" "${NK_SDK_DIR}/runtime/brick/host_link.c" "${NK_SDK_DIR}/runtime/brick/affinity.c" "${NK_SDK_DIR}/runtime/image_build.c"
+                "${NK_SDK_DIR}/runtime/brick/audio_alsa.c" "${NK_SDK_DIR}/runtime/brick/prof.c" "${NK_SDK_DIR}/runtime/brick/ioctl_count.c" "${NK_SDK_DIR}/runtime/brick/mmap_count.c" "${NK_SDK_DIR}/runtime/brick/host_link.c" "${NK_SDK_DIR}/runtime/image_build.c"
                 ${NK_PSP_CRYPTO_SOURCES} "${NK_SDK_DIR}/runtime/ge_worker.c" "${NK_DIR}/src/rt/gpu_sdl3vk/ge_gpu.c" "${NK_DIR}/src/rt/gpu_sdl3vk/tex_scale.c"
                 "${NK_DIR}/src/rt/gpu_sdl3vk/ace_hud.c" "${NK_DIR}/third_party/xbrz/xbrz.c")
         set(_vk "${CMAKE_BINARY_DIR}/vulkan-headers")

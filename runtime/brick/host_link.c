@@ -62,10 +62,8 @@ static void setting(const char *key, const char *value)
 		deadstation_module_setting(key, value);
 }
 
-void brick_affinity(int core);
 static void *reader(void *arg)
 {
-	brick_affinity(0);
 	(void)arg;
 	char line[512];
 	size_t have = 0;

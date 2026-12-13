@@ -151,10 +151,8 @@ bool SDL_WaitConditionTimeout(SDL_Condition *cond, SDL_Mutex *mutex, Sint32 time
 	return signalled;
 }
 
-void brick_affinity(int core);
 static void *thread_main(void *p)
 {
-	brick_affinity(0);
 	SDL_Thread *t = p;
 	t->status = t->fn(t->data);
 	return NULL;

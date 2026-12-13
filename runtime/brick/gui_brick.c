@@ -141,7 +141,6 @@ void brick_control_set(const char *key, const char *inputs)
 	fprintf(stderr, "brick: control.%s on %s\n", key, inputs);
 }
 
-void brick_affinity(int core);
 void brick_game_thread_is_this(void);   /* sdl3_shim.c: its sleeps counted (DSP_HLETIME) */
 /* an axis's reach either side of its middle, by the device; 0 without it */
 static float axis_reach(int fd, int code)
@@ -172,7 +171,6 @@ static unsigned stick_as_nub(float x, float y)
 
 static void *pad_thread(void *arg)
 {
-	brick_affinity(0);
 	const struct handheld *h = arg;
 	int fd = open_pad(h->pad);
 	if (fd < 0) {
@@ -276,7 +274,6 @@ static void brick_init(void)
 		fflush(stderr);
 		_exit(4);
 	}
-	brick_affinity(2);	/* the game's thread (affinity.c) */
 	brick_game_thread_is_this();
 	brick_prof_start();
 	signal(SIGTERM, on_term);
@@ -288,12 +285,9 @@ static void brick_init(void)
 		fflush(stderr);
 		_exit(4);
 	}
-	/* the GE drawn by the GPU (ge_gpu.c), unless DEADSTATION_RECOMP_SOFTWARE_GE is set (the runtime's own rasterizer, dev); a GPU
-	 * renderer that does not start ends the module, its reason in the log, rather than the CPU drawing in its place */
-	const char *soft = getenv("DEADSTATION_RECOMP_SOFTWARE_GE");
-	const int software = soft && soft[0] && strcmp(soft, "0") != 0;
-	s_gpu = !software && gegpu_init();
-	if (!software && !s_gpu) {
+	/* the GE drawn by the GPU (ge_gpu.c); a renderer that does not start ends the module, its reason in the log */
+	s_gpu = gegpu_init();
+	if (!s_gpu) {
 		fprintf(stderr, "brick: the GE's GPU renderer did not start (the reason above): the module ends\n");
 		fflush(stderr);
 		brick_video_term();
@@ -301,7 +295,7 @@ static void brick_init(void)
 	}
 	ge_worker_set_presenter(brick_present_now);
 	atexit(brick_exit);
-	fprintf(stderr, "brick: screen ready, the GE on the %s\n", s_gpu ? "GPU" : "CPU");
+	fprintf(stderr, "brick: screen ready\n");
 }
 
 int __wrap_gui_on(void)
@@ -353,17 +347,15 @@ void ge_worker_stop(void);
 /* a frame to the screen: on the GE worker's thread (runtime/ge_worker.c), after the lists before it */
 static void brick_present_now(uint32_t fbaddr, int fmt, uint32_t stride)
 {
-	if (s_gpu) {
-		const int res = gegpu_present(fbaddr, fmt, stride);
-		if (res == GEGPU_PRESENT_SHOWN) {
-			count_present(1);
+	const int res = gegpu_present(fbaddr, fmt, stride);
+	if (res == GEGPU_PRESENT_SHOWN) {
+		count_present(1);
+		return;
+	}
+	if (res == GEGPU_PRESENT_TARGET_FAILED) {
+		GeGpuFbDescriptor d = { fbaddr, (uint32_t)fmt, stride, 480, 272 };
+		if (gegpu_sync_guest_fb(&d) == GEGPU_SYNC_FAILED)
 			return;
-		}
-		if (res == GEGPU_PRESENT_TARGET_FAILED) {
-			GeGpuFbDescriptor d = { fbaddr, (uint32_t)fmt, stride, 480, 272 };
-			if (gegpu_sync_guest_fb(&d) == GEGPU_SYNC_FAILED)
-				return;
-		}
 	}
 	for (int y = 0; y < 272; y++)
 		for (int x = 0; x < 480; x++)

@@ -186,10 +186,8 @@ static void prof_write(void)
 #include <pthread.h>
 #include <time.h>
 static unsigned s_after;
-void brick_affinity(int core);
 static void *prof_later(void *arg)
 {
-	brick_affinity(0);
 	(void)arg;
 	sleep(s_after);
 	struct itimerval it;
@@ -223,133 +221,8 @@ static void *prof_later(void *arg)
 }
 
 /* DSP_PROF_AFTER=seconds: the sampling starts that long after the first frame */
-/* (dev) DSP_STREAM_KB=N: a thread copying N KB every 16.7 ms between two 8 MB buffers (DSP_STREAM_READ=1: only reading
- * them), beside the game: what memory traffic costs the game's thread, per MB (the renderer's and the GE worker's) */
-static void *dev_stream(void *arg)
-{
-	const size_t kb = (size_t)(uintptr_t)arg, size = 8u << 20;
-	const int read_only = getenv("DSP_STREAM_READ") != NULL;
-	uint8_t *a = malloc(size), *b = malloc(size);
-	if (a == NULL || b == NULL)
-		return NULL;
-	memset(a, 1, size);
-	memset(b, 2, size);
-	size_t at = 0;
-	volatile uint64_t sink = 0;
-	struct timespec next;
-	clock_gettime(CLOCK_MONOTONIC, &next);
-	for (;;) {
-		size_t left = kb << 10;
-		while (left) {
-			const size_t n = left < size - at ? left : size - at;
-			if (read_only) {
-				uint64_t x = 0;
-				for (size_t i = 0; i < n; i += 64)
-					x += *(const uint64_t *)(a + at + i);
-				sink += x;
-			} else
-				memcpy(b + at, a + at, n);
-			at = (at + n) % size;
-			left -= n;
-		}
-		next.tv_nsec += 16683333;
-		if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
-		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
-	}
-	return NULL;
-}
-
-/* (dev) DSP_PROBE=1: a thread timing, every 10 ms, three dependent chains: 2000 loads at random over 32 MB (main memory), 4000
- * loads at random over 256 KB (the shared L2, past the 32 KB L1) and 16000 adds (the clock): what a CPU sees beside the game, the
- * GE and the GPU, said every 5 s ("PROBE": the mean and the best window of each) */
-static uint64_t *probe_cycle(size_t bytes)
-{
-	const size_t n = bytes / 64;
-	uint64_t *buf = aligned_alloc(64, n * 64);
-	uint32_t *order = malloc(n * sizeof(*order));
-	if (buf == NULL || order == NULL)
-		return NULL;
-	for (size_t i = 0; i < n; i++)
-		order[i] = (uint32_t)i;
-	uint64_t r = 0x9E3779B97F4A7C15ull ^ bytes;
-	for (size_t i = n - 1; i > 0; i--) {
-		r ^= r << 13; r ^= r >> 7; r ^= r << 17;
-		const size_t j = (size_t)(r % (i + 1));
-		const uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
-	}
-	for (size_t i = 0; i < n; i++)
-		buf[(size_t)order[i] * 8] = order[(i + 1) % n];
-	free(order);
-	return buf;
-}
-
-static uint64_t probe_now(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
-
-static void *dev_probe(void *arg)
-{
-	(void)arg;
-	uint64_t *dram = probe_cycle(32u << 20), *l2 = probe_cycle(256u << 10);
-	if (dram == NULL || l2 == NULL)
-		return NULL;
-	size_t at = 0, at2 = 0;
-	uint64_t x = 0, from = 0;
-	double sum[3] = { 0 }, best[3] = { 1e9, 1e9, 1e9 };
-	unsigned windows = 0;
-	for (;;) {
-		const uint64_t t0 = probe_now();
-		for (int k = 0; k < 2000; k++)
-			at = (size_t)dram[at * 8];
-		const uint64_t t0b = probe_now();
-		for (int k = 0; k < 4096; k++)   /* the L2 chain warmed: every line once, untimed */
-			at2 = (size_t)l2[at2 * 8];
-		const uint64_t t1 = probe_now();
-		for (int k = 0; k < 4000; k++)
-			at2 = (size_t)l2[at2 * 8];
-		const uint64_t t2 = probe_now();
-		for (int k = 0; k < 2000; k++)
-			__asm__ volatile("add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\t"
-							 "add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1" : "+r"(x));
-		const uint64_t t3 = probe_now();
-		const double v[3] = { (double)(t0b - t0) / 2000.0, (double)(t2 - t1) / 4000.0, (double)(t3 - t2) / 16000.0 };
-		for (int i = 0; i < 3; i++) {
-			sum[i] += v[i];
-			if (v[i] < best[i]) best[i] = v[i];
-		}
-		windows++;
-		if (!from) from = t3;
-		if (t3 - from >= 5000000000ull) {
-			fprintf(stderr, "PROBE 5 s: memory %.1f ns a load (best %.1f), L2 %.2f ns (best %.2f), add %.3f ns (best %.3f) [%zu]\n",
-					sum[0] / windows, best[0], sum[1] / windows, best[1], sum[2] / windows, best[2], (at ^ at2 ^ x) & 1);
-			for (int i = 0; i < 3; i++) { sum[i] = 0; best[i] = 1e9; }
-			windows = 0;
-			from = t3;
-		}
-		struct timespec d = { 0, 10000000 };
-		nanosleep(&d, NULL);
-	}
-	return NULL;
-}
-
 void brick_prof_start(void)
 {
-	if (getenv("DSP_PROBE") != NULL) {
-		pthread_t t;
-		pthread_create(&t, NULL, dev_probe, NULL);
-		pthread_detach(t);
-	}
-	const char *stream = getenv("DSP_STREAM_KB");
-	if (stream != NULL && atoi(stream) > 0) {
-		pthread_t t;
-		pthread_create(&t, NULL, dev_stream, (void *)(uintptr_t)atoi(stream));
-		pthread_detach(t);
-		fprintf(stderr, "prof: (dev) %s %d KB of memory every 16.7 ms on a thread of its own\n",
-				getenv("DSP_STREAM_READ") ? "reading" : "copying", atoi(stream));
-	}
 	s_path = getenv("DSP_PROF");
 	if (s_path == NULL || s_path[0] == '\0')
 		return;

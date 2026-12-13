@@ -1,5 +1,5 @@
 diff --git a/src/rt/hle_audio_codec.c b/src/rt/hle_audio_codec.c
-index 5b73f0cb..bbc34318 100644
+index 5b73f0cb..d7753eec 100644
 --- a/src/rt/hle_audio_codec.c
 +++ b/src/rt/hle_audio_codec.c
 @@ -54,6 +54,11 @@
@@ -58,7 +58,7 @@ index 5b73f0cb..bbc34318 100644
  /* Shared body of the calls that configure an existing ID. A MOut call on a
   * track that is not mono returns NOT_MONO; the public reference keeps the
   * data in that case, but its stereo-to-mono output is not modelled here, so
-@@ -878,6 +890,81 @@ unsigned sr_hle_test_atrac_prime_decodes(int reset) {
+@@ -878,6 +890,79 @@ unsigned sr_hle_test_atrac_prime_decodes(int reset) {
      return n;
  }
  #endif
@@ -77,10 +77,8 @@ index 5b73f0cb..bbc34318 100644
 +static uint32_t s_ad_out;
 +static int s_ad_skip, s_ad_ret, s_ad_n;
 +static int s_ad_result[8];                /* per track: the last frame's outcome (1 written, -1 failed) for its caller */
-+void brick_affinity(int core) __attribute__((weak));
 +static void *atrac_async_main(void *arg) {
 +    (void)arg;
-+    if (brick_affinity) brick_affinity(0);   /* with the other helpers, off the game's core */
 +    pthread_mutex_lock(&s_ad_m);
 +    for (;;) {
 +        while (!s_ad_busy || s_ad_done) pthread_cond_wait(&s_ad_c, &s_ad_m);
@@ -140,7 +138,7 @@ index 5b73f0cb..bbc34318 100644
  static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out) {
      uint32_t src;
      int streamed = atrac_streamed_state(a);
-@@ -938,9 +1025,17 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
+@@ -938,9 +1023,17 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
       * hardening): the complete channels*kept*2 writable span must be valid, and
       * a rejected output address must not leave partial PCM behind. */
      int kept = n - skip;
@@ -159,7 +157,7 @@ index 5b73f0cb..bbc34318 100644
      /* host_pcm is already interleaved channels*n s16 (PR-A contract). */
      if (out)
          for (int i = 0; i < kept * a->channels; i++)
-@@ -957,9 +1052,44 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
+@@ -957,9 +1050,44 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
          if (pk > g_atrac_peak) g_atrac_peak = pk;
          audio_note_atrac_out(out);
      }
@@ -205,7 +203,7 @@ index 5b73f0cb..bbc34318 100644
  
  /* First sceAtracDecodeData of a plain AT3 track against the delay word d of an 8-byte RIFF fact
   * chunk.  MEASURED on a PSP-3000 (firmware 6.61; #1096, PSP-AT3-002 at3-delay-sweep, 2026-10-31,
-@@ -1040,7 +1170,18 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
+@@ -1040,7 +1168,18 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
          return first_err;
      }
      int decoded_samples = 0;
@@ -224,7 +222,7 @@ index 5b73f0cb..bbc34318 100644
      if (st < 0) {
          /* Honest gap: this track cannot produce PCM in this build (unsupported
           * codec, decoder allocation failure, or a frame that failed to decode).
-@@ -1073,12 +1214,18 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
+@@ -1073,12 +1212,18 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
          a->at3FirstFramePending = 0;
          if (atrac_streamed_state(a)) atrac_consume_frame(a);
          a->posSample += decoded_samples;
@@ -245,7 +243,7 @@ index 5b73f0cb..bbc34318 100644
              else {
                  a->posSample = a->loopStartSample >= 0 ? a->loopStartSample : 0;
                  if (a->loopNum > 0) a->loopNum--;
-@@ -1104,6 +1251,19 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
+@@ -1104,6 +1249,19 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
      const uint32_t block_us = st > 0 ? atrac_measured_decode_block_us(a) : 0u;
      s_atrac_last_block_us = block_us;
      if (block_us) sched_delay_current(block_us);
@@ -265,7 +263,7 @@ index 5b73f0cb..bbc34318 100644
      return 0;
  }
  /* sceAtracGetNextSample(id, *outN): how many samples the NEXT DecodeData call
-@@ -1299,7 +1459,19 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
+@@ -1299,7 +1457,19 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
      if (A2) MEM_W32(A2, a->loopEndSample > 0 && a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER ? 1u : 0u);
      return 0;
  }
@@ -286,7 +284,7 @@ index 5b73f0cb..bbc34318 100644
  /* sceAtracGetBufferInfoForResetting and sceAtracResetPlayPosition share one
   * description of the refill that a reset to `sample` needs: one span of the
   * 32-byte PSPSDK pspatrac3.h PspBufferInfo (write address, bytes the guest
-@@ -1467,6 +1639,7 @@ static uint32_t h_AtracGetBufferInfoForResetting(CpuState *s) {
+@@ -1467,6 +1637,7 @@ static uint32_t h_AtracGetBufferInfoForResetting(CpuState *s) {
  #define ATRAC_REINIT_BUDGET 6
  static uint32_t s_atrac_reinit_count = 0u;
  static uint32_t h_AtracReinit(CpuState *s) {

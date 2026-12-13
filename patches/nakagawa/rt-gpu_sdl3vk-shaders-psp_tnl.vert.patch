@@ -1,8 +1,8 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-index 5d24f2e6..bae44128 100644
+index 5d24f2e6..b4bc3958 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-@@ -1,549 +1,161 @@
+@@ -1,549 +1,157 @@
  #version 450
 +#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 +#extension GL_EXT_shader_16bit_storage : require
@@ -463,16 +463,13 @@ index 5d24f2e6..bae44128 100644
 +/* Vert+ (psp.vert's): k_vpad rows above and below the guest's 272 in every target */
 +layout(constant_id = 10) const float k_vpad = 0.0;
 +layout(constant_id = 11) const float k_yscale = 1.0 / 136.0;
-+/* (dev, DSP_SIMPLE_TNL=1) the position and nothing else: the T&L's own cost measured by its absence */
-+layout(constant_id = 12) const bool k_simple_tnl = false;
 +/* psp.frag's push constants up to texsize: cfg z and w the depth's scale and offset into the viewport's depth range (ge_gpu.c
 + * pc_depth_range: the PSP's depth range test), a float's bits; texsize the texture's size and texel offset */
 +layout(push_constant) uniform PCV { ivec4 cfg; vec4 tc; vec4 te; vec4 texsize; } pcv;
 +
 +layout(location = 0) out vec2 v_uv;      /* the sampler's coordinate */
 +layout(location = 2) noperspective out mediump float v_fog;   /* half precision: psp.frag */
-+/* half precision (psp.frag), interpolated as the GPU does (with perspective: the PSP's screen-space colour cost the Mali a multiply
-+ * by w per pixel) */
++/* half precision (psp.frag), interpolated with perspective (the PSP's screen-space colour costs the Mali a multiply by w per pixel) */
 +layout(location = 3) out f16vec4 v_color;
 +
 +/* GeNatRecord.cfg.y (ge_shared.h GE_NAT_*) */
@@ -504,7 +501,7 @@ index 5d24f2e6..bae44128 100644
 +    const uint cfgy = rec.cfg.y;
 +    vec3 pos = in_pos, nrm = in_nrm.xyz;
 +    const uint nw = rec.cfg.x;
-+    if (!k_simple_tnl && nw != 0u) {
++    if (nw != 0u) {
 +        /* the weights shift down one each bone: the loop reads only .x */
 +        vec4 wa = in_w0 * (65535.0 / 32768.0), wb = in_w1 * (65535.0 / 32768.0);
 +        const vec4 p = vec4(pos, 1.0);
@@ -539,7 +536,6 @@ index 5d24f2e6..bae44128 100644
 +    /* z into the viewport's depth range (the PSP's depth range test: the GPU's near and far clipping drops what is outside) */
 +    gl_Position = vec4(P.x * (1.0 / 256.0) - P.w, (P.y + k_vpad * P.w) * k_yscale - P.w,
 +                       P.z * intBitsToFloat(pcv.cfg.z) - intBitsToFloat(pcv.cfg.w) * P.w, P.w);
-+    if (k_simple_tnl) { v_uv = in_uv; v_fog = 1.0; v_color = f16vec4(in_color); return; }
 +
 +    /* fog */
 +    const uint fmode = (cfgy >> 9) & 3u;

@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.c b/src/rt/recomp.c
-index 6acf9bc7..45155dc8 100644
+index 6acf9bc7..d820b41c 100644
 --- a/src/rt/recomp.c
 +++ b/src/rt/recomp.c
 @@ -27,13 +27,16 @@
@@ -165,8 +165,8 @@ index 6acf9bc7..45155dc8 100644
 +    if (n > 0) { ssize_t w = write(2, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1u); (void)w; }
 +}
 +
-+/* A page the game writes again and again (its display lists or vertices in VRAM: ~80 pages a frame, a fault each and
-+ * then an mprotect each post) stays open once opened 3 times within 256 posts, reported at every post; every 256 posts all pages
++/* A page the game writes again and again (its display lists or vertices in VRAM: a fault each and then an mprotect
++ * each post) stays open once opened 3 times within 256 posts, reported at every post; every 256 posts all pages
 + * are closed again and the counts start over. */
 +static uint8_t s_fm_vram_opened[4096];
 +static unsigned s_fm_vram_posts;

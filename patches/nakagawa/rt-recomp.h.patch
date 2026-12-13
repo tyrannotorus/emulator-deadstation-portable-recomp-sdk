@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.h b/src/rt/recomp.h
-index 5ec189af..c4fced01 100644
+index 5ec189af..8e2c0478 100644
 --- a/src/rt/recomp.h
 +++ b/src/rt/recomp.h
 @@ -269,6 +269,27 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
@@ -179,7 +179,7 @@ index 5ec189af..c4fced01 100644
  
 +/* A VFPU quad's load or store (lv.q, sv.q; tools/vfpu_operands.py): an aligned quad in main RAM (the alignment and the region in
 + * one compare) is one 16-byte vector load or store through the guest's view; any other address takes the word accessors and the
-+ * span checks as before. The vector type keeps the two apart: as four word copies the compiler merges the fast path into the
++ * span checks. The vector type keeps the two apart: as four word copies the compiler merges the fast path into the
 + * word path, address arithmetic and all. */
 +typedef uint32_t sr_u32x4 __attribute__((vector_size(16), aligned(4)));
 +#if defined(SR_FASTMEM) && !defined(SR_NULL_PAGE_GUARD) && defined(SR_MEM_FIXED) && defined(SR_CPU_NATIVE)
@@ -569,7 +569,7 @@ index 5ec189af..c4fced01 100644
 +/* A loop's yield (tools/native_calls.py): the function's back-edges count down a C local (SR_LOOP_BATCH_DECL, on its first
 + * line) and only every SR_LOOP_BATCH-th reaches the slice counter, charged that many yields: no load and store of the counter
 + * chained through memory at each iteration. The preemption timer's end of a slice is seen at most SR_LOOP_BATCH back-edges
-+ * later. Verification builds yield at every back-edge, as before. */
++ * later. Verification builds yield at every back-edge. */
 +#ifndef SR_VERIFY
 +#define SR_LOOP_BATCH 8u
 +#define SR_LOOP_BATCH_DECL uint32_t _sr_lb = SR_LOOP_BATCH;
