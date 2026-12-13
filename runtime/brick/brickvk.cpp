@@ -1,7 +1,8 @@
 // The handheld's Vulkan for Nakagawa's GE (gpu_sdl3vk/ge_gpu.c): its three calls into an SDL3 window (sdl3vk.h) answered by the
-// presenter (video.h, panel.h: fb0's pages, no window). The device is the presenter's; a GE frame is copied into an image of the
-// presenter's own (the GE's target stays in the layout it left it in) and drawn onto the next page, the PSP's picture letterboxed
-// until the game draws 4:3 itself. A frame the GE didn't draw (gegpu_present: not resident) comes as pixels (brick_video_frame).
+// presenter (video.h, panel.h: fb0's pages, no window). The device is the presenter's. A GE frame was drawn by its own pass
+// straight into the next page (sdl3vk_pages, sdl3vk_present_page: the page handed to the panel as it is), or is drawn onto the next
+// page from the GE's image (sdl3vk_present_view_ex), the PSP's picture letterboxed until the game draws 4:3 itself. A frame the GE
+// didn't draw (gegpu_present: not resident) comes as pixels (brick_video_frame).
 #include "video.h"
 #include "log.h"
 
@@ -23,6 +24,20 @@ bool started = false;
 
 // the fence of the last page drawn from a GE image (sdl3vk_wait_image)
 vk::Fence lastFence;
+
+// two frames already waiting for the panel (it runs a hair slower than the game): this one given up rather than the renderer, and
+// so the game, held for it
+bool givenUp()
+{
+	video.submitDrain();
+	if (video.panel().waiting() < 2)
+		return false;
+	static unsigned long given;
+	timespec t {};
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	DS_LOG("brick video: a frame given up, two waiting for the panel (%lu so far, at %.1f s)", ++given, (double)t.tv_sec + t.tv_nsec * 1e-9);
+	return true;
+}
 
 // the game's picture in the 4:3 middle of the page (the Brick's whole 1024 x 768, an H700's 640 x 480: all of an RG40XXH's, the
 // middle of an RG SP's 720 x 480), letterboxed in it. The GE draws it at that size (brick_render_scale): shown 1:1
@@ -184,19 +199,40 @@ extern "C" int sdl3vk_present_view_ex(void *vk_view, int imgw, int imgh, int src
 {
 	if (!video.ready() || vk_view == nullptr || srcw <= 0 || srch <= 0 || imgw < srcw || imgh < srch)
 		return 0;
-	// two frames already waiting for the panel (it runs a hair slower than the game): this one given up rather than the renderer,
-	// and so the game, held for it
-	video.submitDrain();
-	if (video.panel().waiting() >= 2) {
-		static unsigned long given;
-		timespec t {};
-		clock_gettime(CLOCK_MONOTONIC, &t);
-		DS_LOG("brick video: a frame given up, two waiting for the panel (%lu so far, at %.1f s)", ++given, (double)t.tv_sec + t.tv_nsec * 1e-9);
+	if (givenUp())
 		return 1;
-	}
 	letterbox((uint32_t)srcw, (uint32_t)srch);
 	lastFence = video.frameImage(vk::ImageView((VkImageView)vk_view), (uint32_t)imgw, (uint32_t)imgh, 0, 0, (uint32_t)srcw,
 			(uint32_t)srch, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal);
+	return 1;
+}
+
+extern "C" int sdl3vk_pages(int width, int height, void **images, void **views, int max)
+{
+	if (!video.ready() || width <= 0 || height <= 0 || video.pageForFrame((uint32_t)width, (uint32_t)height) < 0)
+		return 0;
+	const int n = std::min((int)video.pageTotal(), max);
+	for (int i = 0; i < n; i++)
+	{
+		images[i] = (void *)(VkImage)video.pageImage((uint32_t)i);
+		views[i] = (void *)(VkImageView)video.pageView((uint32_t)i);
+	}
+	return n;
+}
+
+extern "C" int sdl3vk_page_next(void)
+{
+	return video.nextPage();
+}
+
+// the GE's pass drew the frame into the next page: handed to the panel as it is, no pass of ours
+extern "C" int sdl3vk_present_page(int page, int width, int height)
+{
+	if (!video.ready() || page < 0 || width <= 0 || height <= 0 || video.pageForFrame((uint32_t)width, (uint32_t)height) != page)
+		return 0;
+	if (givenUp())
+		return 1;
+	lastFence = video.framePage(nullptr);
 	return 1;
 }
 

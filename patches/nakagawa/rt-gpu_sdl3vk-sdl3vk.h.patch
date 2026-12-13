@@ -1,14 +1,22 @@
 diff --git a/src/rt/gpu_sdl3vk/sdl3vk.h b/src/rt/gpu_sdl3vk/sdl3vk.h
-index e2636248..b9480651 100644
+index e2636248..1c8a1817 100644
 --- a/src/rt/gpu_sdl3vk/sdl3vk.h
 +++ b/src/rt/gpu_sdl3vk/sdl3vk.h
-@@ -195,6 +195,9 @@ int  sdl3vk_window_pixel_size(int *w, int *h);
+@@ -195,6 +195,17 @@ int  sdl3vk_window_pixel_size(int *w, int *h);
   * sdl3vk_present_rgba. Same return semantics. */
  int  sdl3vk_present_image(void *vk_image);
  int  sdl3vk_present_image_ex(void *vk_image, int srcw, int srch);
 +/* (the Brick's presenter) the top-left srcw x srch of an imgw x imgh image, sampled through vk_view where it is: in
 + * SHADER_READ_ONLY_OPTIMAL, its writes made visible by its producer earlier on the same queue */
 +int  sdl3vk_present_view_ex(void *vk_view, int imgw, int imgh, int srcw, int srch);
++/* (the Brick's presenter) the screen's pages, for a frame's pass to draw straight into the next one: their number (at most max),
++ * each one's image and view (B8G8R8A8, linear, written in GENERAL), where a width x height frame fills a page; 0 otherwise */
++int  sdl3vk_pages(int width, int height, void **images, void **views, int max);
++/* the page the next frame goes to, whoever draws it; -1 without the presenter */
++int  sdl3vk_page_next(void);
++/* the frame drawn into page (the next one) shown, its writes earlier on the same queue: 1 (or given up where two frames wait, as
++ * sdl3vk_present_view_ex), 0 where page is not the next frame's or a width x height frame does not fill it (nothing shown) */
++int  sdl3vk_present_page(int page, int width, int height);
  
  /* Wait only for presentation submissions that still read `vk_image`.  GE target
   * destruction uses this instead of draining the entire Vulkan device. */

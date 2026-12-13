@@ -91,6 +91,9 @@ public:
 	vk::ImageView pageView(uint32_t page) const { return screen.view(page); }
 	vk::Image pageImage(uint32_t page) const { return screen.image(page); }
 	vk::Fence framePage(vk::CommandBuffer before);
+	uint32_t pageTotal() const { return pageCount; }
+	// the page the next frame goes to, whoever draws it
+	int nextPage() const { return isReady ? (int)next : -1; }
 	// the page of the last frame given (its fence is the panel's to wait on: Panel::waitDrawn)
 	uint32_t lastPage() const { return lastPageGiven; }
 	// the last frame as RGB24 (the menu's backdrop, a save state's picture)

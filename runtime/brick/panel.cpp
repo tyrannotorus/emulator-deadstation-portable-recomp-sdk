@@ -105,7 +105,8 @@ bool Panel::init(vk::Device device, bool native, std::string& error, uint32_t sm
 	// as wide as fb0's lines: frames are drawn in its first mode.xres columns
 	vk::ExternalMemoryImageCreateInfo external(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT);
 	const vk::ImageCreateInfo imageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, format(), vk::Extent3D(imageWidth, mode.yres, 1), 1, 1,
-			vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
+			vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eInputAttachment |
+			vk::ImageUsageFlagBits::eTransferSrc,
 			vk::SharingMode::eExclusive, nullptr, vk::ImageLayout::eUndefined, &external);
 	vk::DeviceSize imageBytes = 0;
 	if (h700)
