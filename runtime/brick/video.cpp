@@ -176,8 +176,34 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 			error = "Vulkan: the GPU has no extended dynamic state";
 			return false;
 		}
+		// (the PSP SDK) 16-bit arithmetic and 16-bit shader inputs and outputs: the GE's renderer draws its pixels in half precision
+		// (psp.frag's native path; a Mali-G31 runs relaxed-precision code at 32 bits). The GE8300 and the RG40XXH's Mali have both.
+		bool float16 = false;
+		for (const vk::ExtensionProperties& e : physicalDevice.enumerateDeviceExtensionProperties())
+			if (std::string(e.extensionName.data()) == VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)
+				float16 = true;
+		vk::PhysicalDeviceShaderFloat16Int8Features float16Features;
+		vk::PhysicalDevice16BitStorageFeatures storage16Features;
+		if (float16)
+		{
+			vk::PhysicalDeviceFeatures2 query;
+			query.pNext = &float16Features;
+			float16Features.pNext = &storage16Features;
+			physicalDevice.getFeatures2(&query);
+			float16 = float16Features.shaderFloat16 && storage16Features.storageInputOutput16;
+		}
+		if (!float16)
+		{
+			error = "Vulkan: the GPU has no 16-bit shader arithmetic";
+			return false;
+		}
+		float16Features = vk::PhysicalDeviceShaderFloat16Int8Features();
+		float16Features.shaderFloat16 = true;
+		storage16Features = vk::PhysicalDevice16BitStorageFeatures();
+		storage16Features.storageInputOutput16 = true;
 		const char *extensions[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-				VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME };
+				VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
+				VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME };
 		// (the PSP SDK) dual-source blending where the GPU has it: the GE's renderer blends the PSP's constant stencils and 16-bit
 		// targets in fixed function with it (patches/nakagawa/0005)
 		vk::PhysicalDeviceFeatures features;
@@ -189,13 +215,15 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 		dualSrc = features.dualSrcBlend;
 		rasterOrder = rasterOrderable;
 		vk::DeviceCreateInfo deviceInfo(vk::DeviceCreateFlags(), queueInfo, nullptr,
-				vk::ArrayProxyNoTemporaries<const char *const>(rasterOrderable ? 4u : 3u, extensions), &features);
-		dynamicFeatures.pNext = nullptr;
+				vk::ArrayProxyNoTemporaries<const char *const>(rasterOrderable ? 5u : 4u, extensions), &features);
+		storage16Features.pNext = nullptr;
+		float16Features.pNext = &storage16Features;
+		dynamicFeatures.pNext = &float16Features;
 		deviceInfo.pNext = &dynamicFeatures;
 		if (rasterOrderable)
 		{
 			orderFeatures.pNext = nullptr;
-			dynamicFeatures.pNext = &orderFeatures;
+			storage16Features.pNext = &orderFeatures;
 		}
 		device = physicalDevice.createDeviceUnique(deviceInfo);
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);

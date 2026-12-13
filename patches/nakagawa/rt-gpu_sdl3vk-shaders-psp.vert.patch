@@ -1,8 +1,15 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.vert b/src/rt/gpu_sdl3vk/shaders/psp.vert
-index cf777238..251b375d 100644
+index cf777238..1a04fc47 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.vert
-@@ -17,24 +17,36 @@ layout(location = 2) in float in_fog;   /* per-vertex fog factor, 1 = no fog */
+@@ -1,4 +1,6 @@
+ #version 450
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // Copyright (C) 2025-2026 the psp-recomp authors
+ // Copyright (C) 2026 the Nakagawa Recomp authors
+@@ -17,24 +19,36 @@ layout(location = 2) in float in_fog;   /* per-vertex fog factor, 1 = no fog */
  layout(location = 3) in vec4 in_color;  /* UNORM8 RGBA */
  layout(location = 4) in vec4 in_box;    /* edge clamp range (u0, v0, u1, v1); u0 > u1 or v0 > v1: free */
  
@@ -14,7 +21,7 @@ index cf777238..251b375d 100644
 +layout(location = 0) out vec2  v_uv;      /* the sampler's coordinate times rw (psp.frag divides); w = 1 here */
 +layout(location = 1) out float v_rw;
 +layout(location = 2) noperspective out mediump float v_fog;   /* half precision: psp.frag */
-+layout(location = 3) noperspective out mediump vec4  v_color; /* flat shading: every path puts the provoking colour in each vertex */
++layout(location = 3) out f16vec4 v_color;   /* half precision (psp.frag); flat shading: every path puts the provoking colour in each vertex */
 +layout(location = 4) flat out vec4 v_uvbox;                   /* the edge clamp's range in the sampler's units; a free axis unbounded */
  
  /* No contraction of y * (1/136) - 1 into a fused multiply-add: psp_tnl.vert computes the same
@@ -41,8 +48,9 @@ index cf777238..251b375d 100644
 +    v_uv    = (in_uv + pcv.texsize.zw * in_pos.w) / pcv.texsize.xy;
      v_rw    = in_pos.w;
      v_fog   = in_fog;
-     v_color = in_color;
+-    v_color = in_color;
 -    v_uvbox = in_box;
++    v_color = f16vec4(in_color);
 +    const vec4 box = (in_box + pcv.texsize.zwzw) / pcv.texsize.xyxy;
 +    const float big = 3.0e38;
 +    v_uvbox = vec4(in_box.x <= in_box.z ? box.x : -big, in_box.y <= in_box.w ? box.y : -big,

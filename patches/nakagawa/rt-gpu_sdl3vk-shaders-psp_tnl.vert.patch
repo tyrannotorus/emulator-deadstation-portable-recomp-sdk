@@ -1,8 +1,12 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-index 5d24f2e6..6f8d2548 100644
+index 5d24f2e6..bae44128 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-@@ -3,547 +3,155 @@
+@@ -1,549 +1,161 @@
+ #version 450
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
+ // SPDX-License-Identifier: GPL-2.0-or-later
  // Copyright (C) 2025-2026 the psp-recomp authors
  // Copyright (C) 2026 the Nakagawa Recomp authors
  // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
@@ -467,7 +471,9 @@ index 5d24f2e6..6f8d2548 100644
 +
 +layout(location = 0) out vec2 v_uv;      /* the sampler's coordinate */
 +layout(location = 2) noperspective out mediump float v_fog;   /* half precision: psp.frag */
-+layout(location = 3) noperspective out mediump vec4 v_color;
++/* half precision (psp.frag), interpolated as the GPU does (with perspective: the PSP's screen-space colour cost the Mali a multiply
++ * by w per pixel) */
++layout(location = 3) out f16vec4 v_color;
 +
 +/* GeNatRecord.cfg.y (ge_shared.h GE_NAT_*) */
 +const uint N_LIT = 1u, N_NOCOLOR = 2u, N_MATAMB = 4u, N_MATDIF = 8u, N_MATSPE = 16u, N_DIRL = 2048u, N_GENL = 4096u, N_NORMAL = 65536u;
@@ -533,7 +539,7 @@ index 5d24f2e6..6f8d2548 100644
 +    /* z into the viewport's depth range (the PSP's depth range test: the GPU's near and far clipping drops what is outside) */
 +    gl_Position = vec4(P.x * (1.0 / 256.0) - P.w, (P.y + k_vpad * P.w) * k_yscale - P.w,
 +                       P.z * intBitsToFloat(pcv.cfg.z) - intBitsToFloat(pcv.cfg.w) * P.w, P.w);
-+    if (k_simple_tnl) { v_uv = in_uv; v_fog = 1.0; v_color = in_color; return; }
++    if (k_simple_tnl) { v_uv = in_uv; v_fog = 1.0; v_color = f16vec4(in_color); return; }
 +
 +    /* fog */
 +    const uint fmode = (cfgy >> 9) & 3u;
@@ -684,5 +690,5 @@ index 5d24f2e6..6f8d2548 100644
 -    v_color = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
 -                   div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
 -    v_uvbox = vec4(1.0, 1.0, 0.0, 0.0);   /* transform mode: no edge clamp (psp.vert) */
-+    v_color = clamp(c, 0.0, 1.0);
++    v_color = f16vec4(clamp(c, 0.0, 1.0));
  }

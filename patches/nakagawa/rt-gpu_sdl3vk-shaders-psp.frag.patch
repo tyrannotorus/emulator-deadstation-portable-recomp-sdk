@@ -1,8 +1,12 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..e251e22e 100644
+index a8181551..d1031b48 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
-@@ -3,106 +3,92 @@
+@@ -1,108 +1,106 @@
+ #version 450
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_16bit_storage : require
+ // SPDX-License-Identifier: GPL-2.0-or-later
  // Copyright (C) 2025-2026 the psp-recomp authors
  // Copyright (C) 2026 the Nakagawa Recomp authors
  // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
@@ -36,7 +40,9 @@ index a8181551..e251e22e 100644
 + * the PSP's rules from its state, the destination read in raster order; without a depth write, a dropped fragment writes the
 + * destination back (no discard: the GE8300, ge_gpu.c's fixed set).
 + * Specialization constants: k_discard (a test can drop a fragment), k_tnl (psp_tnl.vert's inputs), k_dst, k_src1 (output 1
-+ * blended), k_simple (dev). */
++ * blended), k_fold (the blend's factors folded here), k_aout (what output 0's alpha carries), k_simple (dev): all known from the
++ * pipeline's place in ge_gpu.c's fixed set, so each pipeline's shader does only its own part (a Mali-G31 pays every
++ * instruction of every fragment: the general forms cost the RG40XXH's seed-42 fight twice the old build's fragment cycles). */
 +precision highp float;
 +precision highp int;
 +/* Colours in half precision (mediump: the vertex colours, the texel, the native path's colour arithmetic, the outputs): they are
@@ -46,12 +52,12 @@ index a8181551..e251e22e 100644
 +layout(location = 0) in vec2  v_uv;      /* T&L: the sampler's coordinate; 2D: texel units times rw */
 +layout(location = 1) in float v_rw;
 +layout(location = 2) noperspective in mediump float v_fog;
-+layout(location = 3) noperspective in mediump vec4  v_color;
++layout(location = 3) in f16vec4 v_color;   /* half precision, with perspective (psp_tnl.vert) */
 +layout(location = 4) flat in vec4 v_uvbox;        /* 2D: the edge clamp range in the sampler's units, unbounded where free */
  
 -layout(location = 0) out vec4 o_color;
-+layout(location = 0) out mediump vec4 o_color;
-+layout(location = 0, index = 1) out mediump vec4 o_color1;   /* a: the destination's blend factor where alpha is stored (SRC1_ALPHA) */
++layout(location = 0) out f16vec4 o_color;   /* half precision: the blend unit's own (no widening) */
++layout(location = 0, index = 1) out f16vec4 o_color1;   /* a: the destination's blend factor where alpha is stored (SRC1_ALPHA) */
  
 -layout(set = 0, binding = 0) uniform sampler2D u_tex;
 -/* The destination snapshot (shader blend) has a set of its own, bound once per render op, so the
@@ -91,12 +97,14 @@ index a8181551..e251e22e 100644
 + * passes outside its range (native), 4096 the PSP's blend here (k_dst), 8192 the stencil test here (k_dst), 16384 slope level
 + * of detail (k_dst), 32768 a constant stencil (bl.z) stored as the alpha, 65536 the host twin's full colour, 1048576 the
 + * blend folded, 2097152 the colour test (k_dst)
-+ * The native path's words (ge_gpu.c pc_native): cfg.y the alpha test's top (a float's bits); texenv c0 c1 c2 c4, fogcol E and d2,
-+ * dith fog colour and d0, bl s0 and s1, fixa e0 e1 d1 and the alpha test's bottom, fixb the stored alpha X Y Z W (a float's bits
-+ * in dith and bl):
-+ *   rgb = min(v (c0 + c1 t + c2 ta) + t (c4 ta + E), 1), a = min(va (d0 + d1 ta) + d2 ta, 1); cfg.x bit 3 (NM_MOD) the
-+ *   modulate form, rgb = min(v t c1, 1), a = va ta
-+ *   pass: bottom <= a 255 + 0.5 < top (flag 256: outside), the stored alpha floor(a X + Y) Z + W
++ * The native path's words (ge_gpu.c pc_native), in half precision two to a word (texenv and fogcol, a float's bits):
++ *   texenv.x, .y K (the fast form's colour scale: k k k 1); texenv.z the alpha test's M N, texenv.w its H; fogcol.x the stored
++ *   alpha's X Y; fogcol.y the destination's factor e0 e1; fogcol.z, .w the source's factor s0 (rgb) s1
++ * and the general form's, in full precision: fixa c0 c1 c2 c4, fixb E (rgb) d2, dith the fog colour (rgb) and d0, bl.x d1:
++ *   rgb = v (c0 + c1 t + c2 ta) + t (c4 ta + E), a = va (d0 + d1 ta) + d2 ta, both clamped to 1, fog after; cfg.x bit 3
++ *   (NM_FAST) the fast form, modulate without fog: rgba = v t K
++ *   the alpha test: dropped where |a - M| N + H < 0 (M the range's centre, N -1 for a range and 1 outside it, H the half width
++ *   times -N); the stored alpha clamp(a X + Y) (the alpha, the 5551 stencil bit, a constant)
 + *   output 0: rgb (s0 + s1 a), the destination's factor e0 + e1 a in output 0's or 1's alpha */
  layout(push_constant) uniform PC {
 -    ivec4 cfg;      /* x = texfunc | flags<<8, y = alpha test (func|ref<<8|mask<<16),
@@ -133,6 +141,10 @@ index a8181551..e251e22e 100644
 +layout(constant_id = 5) const bool k_dst = false;
 +/* the pipeline blends with output 1 (dual source): written only there */
 +layout(constant_id = 6) const bool k_src1 = false;
++/* the pipeline's blend has its factors folded here: the colour times the source's factor */
++layout(constant_id = 7) const bool k_fold = false;
++/* output 0's alpha: 0 the folded blend's destination factor, 1 the stored alpha, 2 none (the pipeline writes no alpha) */
++layout(constant_id = 8) const int k_aout = 1;
 +const int GEN_KEEP = 512;
  
 -/* PSP blend factor, integer space — exactly ge.c factor_component(): 0..255 except the
@@ -154,7 +166,9 @@ index a8181551..e251e22e 100644
 -}
 +const int F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_CLEAR = 32, F_FOLDA = 128, F_AOUT = 256, F_SHBLEND = 4096, F_STENCIL = 8192, F_LODFRAG = 16384,
 +          F_SALPHA = 32768, F_FULLC = 65536, F_FOLD = 1048576, F_CTEST = 2097152;
-+const int NM_MOD = 8;   /* native, cfg.x bit 3 (ge_gpu.c pc_native): modulate (or untextured) */
++const int NM_FAST = 8;  /* native, cfg.x bit 3 (ge_gpu.c pc_native): modulate (or untextured), no fog */
++/* a push constant word's two halves */
++f16vec2 h2(float w) { return unpackFloat2x16(floatBitsToUint(w)); }
 +const int NM_GRAD = 16; /* cfg.x bit 4 (ge_gpu.c uv_edge_grad): a 2D primitive with an edge range, minified on the device */
  
 -/* Colour times factor as the PSP rounds it — exactly ge.c blend_mul():
@@ -184,7 +198,7 @@ index a8181551..e251e22e 100644
  int stencil_op(int op, int old, int ref, int fbfmt) {
      switch (op & 7) {
          case 0: return old;
-@@ -121,267 +107,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
+@@ -121,267 +119,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
          default: return old;
      }
  }
@@ -266,35 +280,35 @@ index a8181551..e251e22e 100644
 +void main() {
 +    const int flags = pc.cfg.x >> 8, fbfmt = (flags >> 10) & 3;
 +    if (!k_dst) {   /* native: the coefficients; an untextured draw samples white */
-+        const mediump vec4 v = v_color;
-+        const mediump vec4 t = texel();
-+        const mediump vec4 te = pc.texenv, fc = pc.fogcol, fw = intBitsToFloat(pc.dith), fs = intBitsToFloat(pc.bl);
-+        /* the common draw's form (NM_MOD: modulate, or untextured) apart, and fog and the folded factors only where the draw has
-+         * them: branches on push constants, uniform across the draw (a tile GPU shades every layer of a blended or discarding
-+         * draw: each operation saved is saved at every layer) */
-+        const highp float ta = t.a, va = v.a;
-+        mediump vec3 rgb;
-+        highp float a;
++        /* in half precision (8-bit colours; the alpha test's bounds lie half a step from any 8-bit value): two lanes an
++         * instruction, and the words read as they are */
++        const f16vec4 v = v_color;
++        const f16vec4 t = f16vec4(texel());
++        f16vec4 c;
 +        if (k_simple) {   /* (dev, DSP_SIMPLE_FRAG) the texture times the colour: the arithmetic's own cost by its absence */
-+            rgb = v.rgb * t.rgb;
-+            a = va * ta;
-+        } else if ((pc.cfg.x & NM_MOD) != 0) {
-+            rgb = min(v.rgb * t.rgb * te.y, 1.0);
-+            a = va * ta;
++            c = v * t;
++        } else if ((pc.cfg.x & NM_FAST) != 0) {   /* the common draw's form apart: a branch on a push constant, uniform */
++            c = clamp(v * t * f16vec4(h2(pc.texenv.x), h2(pc.texenv.y)), float16_t(0.0), float16_t(1.0));
 +        } else {
-+            rgb = min(v.rgb * (te.x + te.y * t.rgb + te.z * t.a) + t.rgb * (te.w * t.a + fc.rgb), 1.0);
-+            a = min(va * (intBitsToFloat(pc.dith.w) + pc.fixa.z * ta) + pc.fogcol.w * ta, 1.0);
++            const vec4 vf = vec4(v), tf = vec4(t), fw = intBitsToFloat(pc.dith);
++            vec4 g = clamp(vec4(vf.rgb * (pc.fixa.x + pc.fixa.y * tf.rgb + pc.fixa.z * tf.a) + tf.rgb * (pc.fixa.w * tf.a + pc.fixb.rgb),
++                                vf.a * (fw.w + intBitsToFloat(pc.bl.x) * tf.a) + pc.fixb.w * tf.a), 0.0, 1.0);
++            if ((flags & F_FOG) != 0) g.rgb = mix(fw.rgb, g.rgb, clamp(v_fog, 0.0, 1.0));
++            c = f16vec4(g);
 +        }
++        const float16_t a = c.a;
 +        if (k_discard) {
-+            const highp float x = a * 255.0 + 0.5;
-+            if ((x >= pc.fixa.w && x < intBitsToFloat(pc.cfg.y)) == ((flags & F_AOUT) != 0)) discard;
++            const f16vec2 mn = h2(pc.texenv.z);
++            if (fma(abs(a - mn.x), mn.y, h2(pc.texenv.w).x) < float16_t(0.0)) discard;
 +        }
-+        if ((flags & F_FOG) != 0) rgb = mix(fw.rgb, rgb, clamp(v_fog, 0.0, 1.0));
-+        const highp float sa = floor(a * pc.fixb.x + pc.fixb.y) * pc.fixb.z + pc.fixb.w;
-+        const mediump float d = pc.fixa.x + pc.fixa.y * a, am = a;
-+        if ((flags & F_FOLD) != 0) rgb *= fs.rgb + fs.a * am;
-+        o_color = vec4(rgb, (flags & (F_FOLD | F_FOLDA)) == F_FOLD ? d : sa);
-+        if (k_src1) o_color1 = vec4(0.0, 0.0, 0.0, d);
++        if (k_fold) {
++            const f16vec4 f = f16vec4(h2(pc.fogcol.z), h2(pc.fogcol.w));
++            c.rgb *= f.rgb + f.a * a;
++        }
++        const f16vec2 de = h2(pc.fogcol.y), xy = h2(pc.fogcol.x);
++        const float16_t d = fma(de.y, a, de.x);
++        o_color = f16vec4(c.rgb, k_aout == 0 ? d : k_aout == 1 ? clamp(fma(a, xy.x, xy.y), float16_t(0.0), float16_t(1.0)) : a);
++        if (k_src1) o_color1 = f16vec4(0.0, 0.0, 0.0, d);
 +        return;
      }
 -
@@ -340,7 +354,7 @@ index a8181551..e251e22e 100644
 -            uv += pc.texsize.zw;
 +    /* the destination-reading pipeline: the PSP's rules from its state */
 +    const bool keep = (pc.dith.w & GEN_KEEP) != 0;
-+    const vec4 v = v_color;
++    const vec4 v = vec4(v_color);
 +    vec3 rgb = v.rgb;
 +    float a = v.a;
 +    bool drop = false;
@@ -482,7 +496,7 @@ index a8181551..e251e22e 100644
 +    /* the destination-reading pipeline */
 +    const vec4 dst = subpassLoad(u_dst);
 +    if (drop) {
-+        if (keep) { o_color = dst; return; }
++        if (keep) { o_color = f16vec4(dst); return; }
 +        if (k_discard) discard;
 +    }
 +    ivec4 dpx = ivec4(dst * 255.0 + 0.5);
@@ -511,7 +525,7 @@ index a8181551..e251e22e 100644
 +        const int smask = (pc.bl.z >> 16) & 0xFF, sref = (pc.bl.z >> 8) & 0xFF;
 +        if (!test8(pc.bl.z & 7, sref & smask, dpx.a & smask)) {
 +            if ((pc.bl.w & 7) == 0) {
-+                if (keep) { o_color = dst; return; }
++                if (keep) { o_color = f16vec4(dst); return; }
 +                if (k_discard) discard;
 +            }
              stencil_fail = true;
@@ -618,5 +632,5 @@ index a8181551..e251e22e 100644
 +    const int lop = (pc.dith.w >> 4) & 31;
 +    if (lop != 0) o = vec4(logic_op(lop - 1, ivec4(clamp(o, 0.0, 1.0) * 255.0 + 0.5), ivec4(dst * 255.0 + 0.5))) * (1.0 / 255.0);
 +    const int cm = pc.dith.w & 15;
-+    o_color = vec4((cm & 1) != 0 ? o.r : dst.r, (cm & 2) != 0 ? o.g : dst.g, (cm & 4) != 0 ? o.b : dst.b, (cm & 8) != 0 ? o.a : dst.a);
++    o_color = f16vec4((cm & 1) != 0 ? o.r : dst.r, (cm & 2) != 0 ? o.g : dst.g, (cm & 4) != 0 ? o.b : dst.b, (cm & 8) != 0 ? o.a : dst.a);
  }
