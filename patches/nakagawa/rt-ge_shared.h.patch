@@ -1,8 +1,8 @@
 diff --git a/src/rt/ge_shared.h b/src/rt/ge_shared.h
-index 803247d3..d1f80327 100644
+index 803247d3..d607c34c 100644
 --- a/src/rt/ge_shared.h
 +++ b/src/rt/ge_shared.h
-@@ -401,12 +401,31 @@ typedef struct GeTnlParams {
+@@ -401,12 +401,81 @@ typedef struct GeTnlParams {
      float mat_spe[3];                      /* material specular colour */
      float spec_coef;                       /* the specular power, as GeState */
      GeTnlLight light[GE_TNL_LIGHTS];
@@ -23,6 +23,56 @@ index 803247d3..d1f80327 100644
 +    uint32_t nan_bits;
  } GeTnlParams;
  
++/* ---- native T&L data (the GPU's own layout, made once) -------------------------------------------------------------------
++ * A vertex as psp_tnl.vert reads it, whatever PSP format it came from: converted once per distinct vertex range (ge.c's vertex
++ * cache) and drawn from the GPU buffer from then on. Position and texture coordinate as floats, the normal as a direction (signed
++ * 16-bit: every use normalizes it), the colour as RGBA8 (r in the low byte), the skinning weights as 16-bit integers of which
++ * 32768 is 1.0 (exact for the PSP's 8- and 16-bit weights). */
++typedef struct GeNatVtx {
++    float x, y, z;
++    int16_t nx, ny, nz, npad;
++    float u, v;
++    uint32_t rgba;
++    uint16_t w[GE_TNL_MAX_WEIGHTS];
++} GeNatVtx;
++_Static_assert(sizeof(GeNatVtx) == 48, "GeNatVtx is psp_tnl.vert's 48-byte vertex");
++
++/* A light as psp_tnl.vert reads it: position (point) or direction, and its type in w (0 off, 1 directional, 2 point); the colours
++ * with the light's components in dcol.w (0 diffuse, 1 + specular, 2 powered diffuse); attenuation (constant, linear, quadratic). */
++typedef struct GeNatLight { float pos[4], acol[4], dcol[4], scol[4], att[4]; } GeNatLight;
++
++/* A draw's record (psp_tnl.vert's uniform block, std140: vec4s only), made from GeTnlParams: the matrices folded so a vertex takes
++ * one 3x4 (world) and one 4x4 (to the screen's homogeneous pixels) transform; the lights as the shader uses them. The fields every
++ * vertex reads come first. Only the bones the draw's weights use are written. */
++typedef struct GeNatRecord {
++    float screen[4][4];     /* rows: (X, Y, Z, W) of the screen position in pixels (and depth / 65535) times W */
++    float world[3][4];      /* rows: world position = (row . (p, 1)) */
++    uint32_t cfg[4];        /* x weights 0..8, y flags (GE_NAT_*), z the colour a vertex without one has (RGBA8), w lit alpha */
++    float tex[4];           /* texel units: u scale, v scale, u offset, v offset (scale and offset times the texture's size) */
++    float viewz[4];         /* row: view-space z of a world position (fog) */
++    float fog[4];           /* end, slope, the constant factor */
++    float emissive[4];
++    float amb[4];           /* the ambient light (GE_NAT_DIRL: plus every light's ambient); w ambient alpha / 255 */
++    float mat_amb[4], mat_dif[4], mat_spe[4];   /* mat_spe.w: the specular power */
++    float ldir[3][4];       /* GE_NAT_DIRL: the lights' directions by axis (x of lights 0..3, y, z); a light off is 0 */
++    float ldif[3][4];       /* GE_NAT_DIRL: their diffuse colours by channel */
++    float texwh[4];         /* the texture's width and height (texture map modes 1 and 2) */
++    float tgen[3][4];       /* the texgen matrix's rows (texture map mode 1) */
++    float env[2][4];        /* the environment map's two light directions (mode 2) */
++    GeNatLight light[GE_TNL_LIGHTS];   /* GE_NAT_GENL: the lights on, packed, their count in cfg.y */
++    float bone[GE_TNL_MAX_WEIGHTS][3][4];   /* rows of each bone matrix */
++} GeNatRecord;
++#define GE_NAT_RECORD_FIXED ((uint32_t)offsetof(GeNatRecord, bone))   /* the record up to its bones */
++/* GeNatRecord.cfg.y */
++enum { GE_NAT_LIT = 1, GE_NAT_NOCOLOR = 2, GE_NAT_MATAMB = 4, GE_NAT_MATDIF = 8, GE_NAT_MATSPE = 16,
++       GE_NAT_TMAP_SHIFT = 5,     /* 2 bits: texture map mode 0..2 */
++       GE_NAT_TSRC_SHIFT = 7,     /* 2 bits: its source (mode 1) */
++       GE_NAT_FOG_SHIFT = 9,      /* 2 bits: fog 0 none, 1 the constant, 2 by depth */
++       GE_NAT_DIRL = 2048,        /* lights on, every one directional and diffuse only: ldir and ldif */
++       GE_NAT_GENL = 4096,        /* lights on, some point, specular or powered: the light array */
++       GE_NAT_NLIGHT_SHIFT = 13,  /* 3 bits: GE_NAT_GENL's count */
++       GE_NAT_NORMAL = 65536 };   /* the normal used (lights, environment map, a normal texgen source) */
++
  /* A PRIM for tnl_prim: `refs` holds `nrefs` vertex references in PRIM order, `tri` holds
   * `ntri` index triples into refs, each in the order ge.c submits that triangle (the cull and
   * strip-parity flips applied), so triangle k's vertices are refs[tri[3k]], refs[tri[3k+1]] and
@@ -34,7 +84,7 @@ index 803247d3..d1f80327 100644
  typedef struct GeTnlPrim {
      const GeTnlParams *params;
      const GeTnlVtx *refs;
-@@ -414,8 +433,49 @@ typedef struct GeTnlPrim {
+@@ -414,8 +483,29 @@ typedef struct GeTnlPrim {
      const uint32_t *tri;
      uint32_t ntri;
      float box[4];                      /* x0, y0, x1, y1: framebuffer pixels every vertex is in */
@@ -46,45 +96,25 @@ index 803247d3..d1f80327 100644
 +    uint32_t params_id;                /* the same id: the same record as the last PRIM's (0: compare it) */
 +    uint32_t vtx_stride;               /* with vtx_off NULL: vertex u's offset is u * vtx_stride */
 +    const uint16_t *tri16;             /* set: `tri` as 16-bit indices, read in its place */
-+    /* ring != 0: ge.c wrote the PRIM's record, raw vertices, corners and indices into the renderer's T&L ring
-+     * (gegpu_ring_get): its first index there, its record's byte offset, its first corner's index, and per region (0 indices,
-+     * 1 records and raw vertices, 2 corners) the oldest position it reads and the ring's end after it */
-+    uint32_t ring, ring_first, ring_param, ring_corner;
++    /* ring != 0: ge.c wrote the PRIM's record (GeNatRecord), native vertices and indices into the renderer's T&L ring
++     * (gegpu_ring_get): its first index there, its record's byte offset, and per region (0 indices, 1 records, 2 vertices for one
++     * draw) the oldest position it reads and the ring's end after it; nat_voff the first vertex its indices name (from region 2's
++     * start: the cache's arena follows it), nrefs how many */
++    uint32_t ring, ring_first, ring_param;
 +    uint64_t ring_lo[3], ring_end[3];
++    uint32_t nat_voff;
++    /* (ge.c to its ring writer) flat shading: each triangle's first vertex gives the triangle its normal and colour */
++    uint32_t flat;
 +    /* the lowest alpha psp_tnl.vert gives the PRIM's vertices (its `a`, before the texture function), 0 when not known: the
 +     * renderer drops an alpha test it proves always passes (alpha_proven) */
 +    uint32_t amin;
-+    /* the vertex configuration psp_tnl.vert is specialized for (ge_tnl_vcfg); set with ring, else made from params */
-+    uint32_t vcfg[3];
  } GeTnlPrim;
  
-+/* The vertex configuration psp_tnl.vert is compiled for (its constants 13-15): the record's vertex format, skinning,
-+ * lighting (each light on, point, components), texture map and fog. A field the configuration does not read is zeroed, so
-+ * PRIMs that run the same code share one pipeline: the weights' format without skinning, the normal without lighting or a
-+ * texture map that reads it, the material and lights without lighting, the map's source outside projection mapping.
-+ *   [0] the format's offsets (vfmt[0]); [1] its formats (vfmt[1] bits 0-23) and the weights' offset (bits 24-31);
-+ *   [2] weights 0..8 (bits 0-3), lit (4), material update (5-7), texture map (8-9) and its source (10-11), fog mode
-+ *       (12-13), light l on (16 + 4l), point (17 + 4l), components (18 + 4l, 2 bits) */
-+static inline void ge_tnl_vcfg(const GeTnlParams *q, uint32_t out[3]) {
-+    const uint32_t w = q->weights > 8u ? 8u : q->weights, lit = q->lighting != 0u;
-+    const uint32_t tmm = q->texmap & 3u, tsrc = tmm == 1u ? (q->texmap >> 8) & 3u : 0u;
-+    uint32_t v0 = q->vfmt[0], v1 = q->vfmt[1] & 0xFFFFFFu, wo = q->vfmt[2] & 255u;
-+    if (!w) { v1 &= ~0xFF0000u; wo = 0u; }   /* the weights' format, count and offset: read only to skin */
-+    if (!lit && tmm != 2u && !(tmm == 1u && tsrc == 2u)) { v0 |= 0xFF00u; v1 &= ~0xF0u; }   /* no normal read */
-+    uint32_t mode = w | lit << 4 | tmm << 8 | tsrc << 10 | (q->fog_mode & 3u) << 12;
-+    if (lit) {
-+        mode |= (q->mat_update & 7u) << 5;
-+        for (uint32_t l = 0; l < GE_TNL_LIGHTS; l++)
-+            if (q->light[l].on)
-+                mode |= (1u | (q->light[l].point ? 2u : 0u) | (q->light[l].comp & 3u) << 2) << (16u + 4u * l);
-+    }
-+    out[0] = v0; out[1] = v1 | wo << 24; out[2] = mode;
-+}
 +
  /* Implemented in ge.c. */
  void      ge_set_gpu_hooks(const GeGpuHooks *h);
  const GeGpuHooks *ge_get_gpu_hooks(void);
-@@ -522,6 +582,9 @@ void      ge_decode_tex_rgba(uint32_t *out);
+@@ -522,6 +612,9 @@ void      ge_decode_tex_rgba(uint32_t *out);
   * address, buffer width and size (tex_mip_*), with level 0's format, swizzle and CLUT.
   * out must hold that level's (1 << tex_mip_wlog2) * (1 << tex_mip_hlog2) words. */
  void      ge_decode_tex_level_rgba(uint32_t level, uint32_t *out);

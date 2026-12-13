@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge.c b/src/rt/ge.c
-index daf2aead..69a6320f 100644
+index daf2aead..362eff8c 100644
 --- a/src/rt/ge.c
 +++ b/src/rt/ge.c
 @@ -175,7 +175,17 @@ enum {
@@ -554,7 +554,7 @@ index daf2aead..69a6320f 100644
      p->tex[0] = ge.tex_scale_u; p->tex[1] = ge.tex_scale_v;
      p->tex[2] = ge.tex_off_u;   p->tex[3] = ge.tex_off_v;
      p->tex[4] = (float)ge.tex_w; p->tex[5] = (float)ge.tex_h;
-@@ -5357,6 +5677,391 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5357,6 +5677,439 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      }
  }
  
@@ -684,6 +684,50 @@ index daf2aead..69a6320f 100644
 +void sdk_sprite_draw(SdkSpriteDraw *d) __attribute__((weak));
 +#endif
 +
++/* (dev) DSP_VTXCENSUS=1: every 5 s, the T&L PRIMs' vertex and index bytes a GE run, each range (address, bytes, vertex type)
++ * classed by its content hash: again within the run, the same as in an earlier run, changed since, or new */
++static uint64_t census_hash(const uint8_t *p, uint32_t n) {
++    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
++    uint32_t i = 0;
++    for (; i + 8u <= n; i += 8u) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
++    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
++    return h;
++}
++static void vtx_census(int kind, const uint8_t *p, uint32_t addr, uint32_t bytes, uint32_t vtype) {
++    static int on = -1;
++    if (on < 0) on = getenv("DSP_VTXCENSUS") != NULL;
++    if (!on || !p || !bytes) return;
++    enum { N = 16384 };
++    static struct { uint32_t addr, bytes, vtype, run; uint64_t hash; } t[N];
++    static uint64_t from, runs0, c[2][4], b[2][4], prims;
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++    if (!from) { from = now; runs0 = g_ge_run_gen; }
++    const uint64_t h = census_hash(p, bytes);
++    uint32_t k = (addr * 2654435761u ^ bytes * 40503u ^ vtype * 97u ^ (uint32_t)kind) & (N - 1u);
++    int cls = 3;   /* new */
++    for (int probe = 0; probe < 64; probe++, k = (k + 1u) & (N - 1u)) {
++        if (!t[k].bytes) { t[k].addr = addr; t[k].bytes = bytes; t[k].vtype = vtype | (uint32_t)kind << 31; t[k].hash = h; t[k].run = g_ge_run_gen; break; }
++        if (t[k].addr == addr && t[k].bytes == bytes && t[k].vtype == (vtype | (uint32_t)kind << 31)) {
++            cls = t[k].hash != h ? 2 : t[k].run == g_ge_run_gen ? 0 : 1;
++            t[k].hash = h; t[k].run = g_ge_run_gen;
++            break;
++        }
++    }
++    c[kind][cls]++; b[kind][cls] += bytes;
++    if (kind == 0) prims++;
++    if (now - from >= 5000000000ull) {
++        const double r = (double)(g_ge_run_gen - runs0 ? g_ge_run_gen - runs0 : 1u);
++        fprintf(stderr, "VTXCENSUS 5 s, %.0f runs, a run: %.0f PRIMs; vertices KB again %.1f same %.1f changed %.1f new %.1f (ranges %.0f %.0f %.0f %.0f); "
++                "indices KB again %.1f same %.1f changed %.1f new %.1f\n", r, prims / r,
++                b[0][0] / r / 1024.0, b[0][1] / r / 1024.0, b[0][2] / r / 1024.0, b[0][3] / r / 1024.0,
++                c[0][0] / r, c[0][1] / r, c[0][2] / r, c[0][3] / r,
++                b[1][0] / r / 1024.0, b[1][1] / r / 1024.0, b[1][2] / r / 1024.0, b[1][3] / r / 1024.0);
++        memset(c, 0, sizeof c); memset(b, 0, sizeof b); prims = 0; from = now; runs0 = g_ge_run_gen;
++    }
++}
++
 +static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt) {
 +    if (!s_gpu || !s_gpu->tnl_prim || !tnl_enabled() || count < 3 || s_wide_d) return 0;
 +    if (!tnl_state_ok(type, vf)) { s_tnl_cpu++; return 0; }
@@ -734,6 +778,8 @@ index daf2aead..69a6320f 100644
 +        }
 +    }
 +    const int raw_mode = vb != NULL;
++    vtx_census(0, vb, va0, nv * stride, ge.vtype);
++    if (idxfmt == 1 || idxfmt == 2) vtx_census(1, ge_ram_span(ibase, (uint32_t)count << (idxfmt - 1)), ibase, (uint32_t)count << (idxfmt - 1), (uint32_t)type);
 +    if (!raw_mode) {
 +        for (uint32_t u = 0; u < nv; u++) {
 +            GeTnlVtx *o = &s_tnl_refs[u];
@@ -853,6 +899,7 @@ index daf2aead..69a6320f 100644
 +        const uint32_t tn = n - t0 < per ? n - t0 : per;
 +        GeTnlPrim prim = { use_pp, s_tnl_refs, nv, s_tnl_tri + t0, tn / 3u,
 +                           { box[0], box[1], box[2], box[3] }, raw, raw_bytes, NULL, use_id, vstride };
++        prim.flat = !ge.shade_gouraud;
 +        uint64_t profile_started = ge_cpu_profile_begin();
 +        const int taken = s_gpu->tnl_prim(&prim);
 +        ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
@@ -931,6 +978,7 @@ index daf2aead..69a6320f 100644
 +        const uint32_t tn = n - t0 < per ? n - t0 : per;
 +        GeTnlPrim prim = { pp, s_tnl_refs, nv, s_tnl_tri + t0, tn / 3u, { box[0], box[1], box[2], box[3] },
 +                           (const uint8_t *)s_tnl_refs, nv * (uint32_t)sizeof(GeTnlVtx), NULL, s_params_id, (uint32_t)sizeof(GeTnlVtx) };
++        prim.flat = !ge.shade_gouraud;
 +        if (!s_gpu->tnl_prim(&prim)) {
 +            static int said;
 +            if (!said++)
@@ -946,7 +994,7 @@ index daf2aead..69a6320f 100644
  /* Offer the PRIM to the backend. Returns 1 when the backend drew it (or, as raster_tri would
   * for every triangle, the depth surface could not be prepared), 0 to run the CPU path. */
  static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, uint32_t ibase,
-@@ -5370,23 +6075,144 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5370,23 +6123,144 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
          s_tnl_cpu++;
          return 0;
      }
@@ -1099,7 +1147,7 @@ index daf2aead..69a6320f 100644
          if (vf->w_n) read_weights(a, vf, o->w);
          vtx_linear_end();
          float pos[3] = { o->x, o->y, o->z }, nrm[3] = { o->nx, o->ny, o->nz };
-@@ -5427,7 +6253,34 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5427,7 +6301,34 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
          memcpy(hi, shi, sizeof(hi));
      }
      float box[4];
@@ -1134,7 +1182,7 @@ index daf2aead..69a6320f 100644
      /* The triangles, in the order draw_prim submits them. */
      uint32_t n = 0;
      for (int i = 2; i < count; i++) {
-@@ -5439,16 +6292,42 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5439,16 +6340,42 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
              int flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? (i & 1) : 0);
              if (flip) { int t = i0; i0 = i1; i1 = t; }
          }
@@ -1182,7 +1230,7 @@ index daf2aead..69a6320f 100644
      uint64_t profile_started = ge_cpu_profile_begin();
      int taken = s_gpu->tnl_prim(&prim);
      ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
-@@ -5457,6 +6336,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
+@@ -5457,6 +6384,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase,
      s_stat.gpuprim += n / 3u;
      return 1;
  }
@@ -1190,7 +1238,7 @@ index daf2aead..69a6320f 100644
  
  /* When an entire 3D primitive lands behind the near plane (all clip-w <= NEAR_W), dump the raw
   * model-space position, the resulting w's, and the full matrix state -- distinguishes "camera
-@@ -6151,7 +7031,17 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6151,7 +7079,17 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
      int type = (op >> 16) & 7;
      int count = op & 0xFFFF;
      draw_prim_note_profile(type, count);
@@ -1209,7 +1257,7 @@ index daf2aead..69a6320f 100644
      primitive_profile_note_draw(type, count, &vf);
      draw_prim_count_list(type, count, &vf);
  #ifdef SR_GE_FRONTEND_PROFILE
-@@ -6201,7 +7091,16 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6201,7 +7139,16 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
       * those reads out of the sparse event population. */
      s_primitive_profile_counting = 0;
      primitive_profile_clear_pending();
@@ -1226,7 +1274,7 @@ index daf2aead..69a6320f 100644
  
      s_primitive_profile_counting = s_primitive_profile;
      if (type == 0) {           /* points */
-@@ -6257,6 +7156,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6257,6 +7204,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = (flags & GE_IMM_FOG) != 0u;
      ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
      ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
@@ -1236,7 +1284,7 @@ index daf2aead..69a6320f 100644
      ge_note_mip_draw();
  
      if (type == 0) {
-@@ -6280,6 +7182,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6280,6 +7230,9 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = old_fog;
      ge.dither_enable = old_dither;
      ge.shade_gouraud = old_gouraud;
@@ -1246,7 +1294,7 @@ index daf2aead..69a6320f 100644
      g_frame_prims++;
      if (type == 6) g_ge_list_through_sprites++;
  }
-@@ -6450,7 +7355,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
+@@ -6450,7 +7403,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
      return next;
  }
  
@@ -1256,7 +1304,7 @@ index daf2aead..69a6320f 100644
      uint64_t perf_started = sr_perf_now_ns();
      if (!resume) s_ge_finish_id = 0u;   /* a new list has run no FINISH yet */
      ge_cpu_profile_configure();
-@@ -6911,6 +7818,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
+@@ -6911,6 +7866,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
               * the hardware (PPSSPP TextureCacheCommon::LoadClut). */
              uint32_t bytes = (data & 0x3F) * 32;
              if (bytes > sizeof(ge.clutram)) bytes = sizeof(ge.clutram);
@@ -1264,7 +1312,7 @@ index daf2aead..69a6320f 100644
              ge_clut_note_load(bytes);
              if (!sr_guest_span_readable(ge.clut_addr, bytes)) {
                  fprintf(stderr, "GE_LOADCLUT: invalid source span addr=0x%08" PRIx32 " bytes=%" PRIu32 "\n",
-@@ -7209,15 +8117,100 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7209,15 +8165,100 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
              return addr;
          }
          uint32_t op=MEM_R32(addr);
@@ -1366,7 +1414,7 @@ index daf2aead..69a6320f 100644
          switch (cmd) {
              case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
              /* Immediate-mode vertex registers. Only VAP submits; the other nine
-@@ -7558,3 +8551,851 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
+@@ -7558,3 +8599,1193 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
      return !ge_vram_cli_bad_read;
  }
  #endif /* SR_GE_VRAM_DECODER_CLI */
@@ -1396,27 +1444,23 @@ index daf2aead..69a6320f 100644
 +typedef struct { uint32_t a, b; } SplitWord2;
 +typedef struct { uint32_t fb; int x0, x1; GeVtx v[3]; int persp; } SplitWing;
 +typedef struct { void (*fn)(const void *); uint32_t frame_end; } SplitPost;
-+typedef struct { float box[4]; uint32_t ntri, nrefs, first, param, corner, amin, vcfg[3]; uint64_t lo[3], end[3]; } SplitTnlR;
++typedef struct { float box[4]; uint32_t ntri, nrefs, first, param, voff, amin; uint64_t lo[3], end[3]; } SplitTnlR;
 +
-+/* the renderer's T&L ring (ge_gpu.c): the front writes a PRIM's record, raw vertices, corners and indices there, the
-+ * GPU reads them, and the back only appends the draw. Region 0 the indices, region 1 the records and raw vertices, region 2 the
-+ * corners, each from its own base; positions are running byte counts. The corners apart: a draw's indices then span its own
-+ * corners only, so a GPU that runs the vertex shader over the index range [min, max] (the H700's Mali) runs it for nothing else.
-+ * The front writes only (the mapping is write-combined). */
-+int gegpu_ring_get(uint8_t **map, uint32_t *idx_bytes, uint32_t *data_bytes, uint32_t *corner_bytes, uint32_t *ubo_align)
-+    __attribute__((weak));
++/* the renderer's T&L ring (ge_gpu.c): the front writes a PRIM's record, native vertices and indices there, the GPU reads them,
++ * and the back only appends the draw. Region 0 the indices, 1 the records, 2 vertices converted for one draw, each a ring from its
++ * own base (positions are running byte counts); 3 the vertex cache's arena, two halves the front takes turns with. The front
++ * writes only (the mapping is write-combined). */
++int gegpu_ring_get(uint8_t **map, uint32_t size[4], uint32_t *ubo_align) __attribute__((weak));
 +uint64_t gegpu_ring_free(int g) __attribute__((weak));
 +void gegpu_ring_room(void) __attribute__((weak));
++uint64_t gegpu_span_rejects(void) __attribute__((weak));
 +static uint8_t *s_rg_map;
-+static uint32_t s_rg_size[3], s_rg_base[3], s_rg_align;
++static uint32_t s_rg_size[4], s_rg_base[4], s_rg_align;
 +static int s_rg_on = -1;
 +static uint64_t s_rg_w[3];
 +static uint64_t s_rg_par_pos;
 +static uint32_t s_rg_par_id;
 +static int s_rg_par_valid;
-+static uint32_t s_rg_vcfg[3];   /* the record's vertex configuration (ge_tnl_vcfg) */
-+static struct { const uint8_t *raw; uint32_t bytes, run; uint64_t pos; } s_rg_recent[4];
-+static int s_rg_next;
 +
 +/* the matrices (world .. morph weights) and the CLUT RAM stay out of the state copy */
 +#define ST_A_END   offsetof(GeState, world)
@@ -1663,34 +1707,6 @@ index daf2aead..69a6320f 100644
 +    return w;
 +}
 +
-+/* a PRIM into the ring: what the GPU reads, written here; the back gets the draw */
-+/* The lowest alpha psp_tnl.vert gives a PRIM's vertices (its `a`, before the texture function), for the renderer's alpha-test
-+ * proof: from the record alone where that decides it (lit with the record's alpha, no colour, 5:6:5 colours), else from the
-+ * vertices' colours, read as the shader reads them */
-+static uint32_t tnl_alpha_min(const GeTnlPrim *p) {
-+    const GeTnlParams *q = p->params;
-+    if (q->lighting && !(q->mat_update & 1u))
-+        return q->lit_alpha > 0x7FFFFFFFu ? 0u : q->lit_alpha > 255u ? 255u : q->lit_alpha;   /* clamp8(int(lit_alpha)) */
-+    const uint32_t co = q->vfmt[0] >> 24, cf = (q->vfmt[1] >> 12) & 15u;
-+    uint32_t m;
-+    if (co == 255u) m = q->absent_color >> 24;
-+    else if (cf == 4u) m = 255u;
-+    else {
-+        m = 255u;
-+        for (uint32_t u = 0; u < p->nrefs && m; u++) {
-+            const uint8_t *c = p->raw + (p->vtx_off ? p->vtx_off[u] : u * p->vtx_stride) + co;
-+            const uint32_t a = cf == 7u ? c[3] : cf == 5u ? ((c[1] & 0x80u) ? 255u : 0u) : (uint32_t)(c[1] >> 4) * 17u;
-+            if (a < m) m = a;
-+        }
-+    }
-+    if (q->lighting) {   /* clamp8((a * amb_alpha + 127) / 255) */
-+        if (q->amb_alpha > 0x7FFFFFFFu) return 0u;
-+        const uint64_t l = ((uint64_t)m * q->amb_alpha + 127u) / 255u;
-+        m = l > 255u ? 255u : (uint32_t)l;
-+    }
-+    return m;
-+}
-+
 +/* (dev) DSP_TNLMIX=1: every 5 s, what the T&L PRIMs asked of psp_tnl.vert: indices and vertices, by weights per vertex,
 + * lighting (and lights on), colour, normal and position formats, texture map and fog mode */
 +static void tnl_mix_note(const GeTnlPrim *p) {
@@ -1747,94 +1763,468 @@ index daf2aead..69a6320f 100644
 +    }
 +}
 +
++/* ---- native T&L data ----
++ * A T&L PRIM reaches the GPU as native data: its vertices in one layout (ge_shared.h GeNatVtx) whatever PSP format they had, its
++ * record with the matrices folded (GeNatRecord), its triangles as 32-bit indices of those vertices. The vertices come from the
++ * vertex cache: each distinct range the game draws (its guest address, bytes and vertex type) is converted once into the ring's
++ * arena (region 3) and drawn from there while its bytes are the same, which their content hash, read at every use, decides. A
++ * range whose bytes keep changing (the game writes it every frame) is converted for each draw into region 2 instead, as are a
++ * morphing PRIM's, a range not in one host span, a patch's and a flat-shaded PRIM's (each triangle its own three vertices, the
++ * provoking one's normal and colour). The arena has two halves: when one is full the other is taken, once the GPU is done with
++ * every draw that read it (region 0's progress), and every entry in it is forgotten. */
++static uint64_t nat_hash(const uint8_t *p, uint32_t n) {
++    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ n, h1 = 0xC2B2AE3D27D4EB4Full, h2 = 0x165667B19E3779F9ull, h3 = 0x27D4EB2F165667C5ull;
++    uint32_t i = 0;
++    for (; i + 32u <= n; i += 32u) {   /* four lanes: an in-order core multiplies them side by side */
++        uint64_t w[4];
++        memcpy(w, p + i, 32);
++        h0 = (h0 ^ w[0]) * 0xff51afd7ed558ccdull; h1 = (h1 ^ w[1]) * 0xc4ceb9fe1a85ec53ull;
++        h2 = (h2 ^ w[2]) * 0xff51afd7ed558ccdull; h3 = (h3 ^ w[3]) * 0xc4ceb9fe1a85ec53ull;
++        h0 ^= h0 >> 29; h1 ^= h1 >> 31; h2 ^= h2 >> 29; h3 ^= h3 >> 31;
++    }
++    uint64_t h = h0 ^ (h1 * 3u) ^ (h2 * 5u) ^ (h3 * 7u);
++    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
++    return h ^ (h >> 32);
++}
++
++/* the guest's vertex layout, from the record's vfmt (offsets -1 when absent; formats 1 8-bit, 2 16-bit, 3 float; colour 4-7) */
++typedef struct { int pos_off, pos_fmt, nrm_off, nrm_fmt, tc_off, tc_fmt, col_off, col_fmt, w_off, w_fmt, w_n; } NatFmt;
++static void nat_fmt(const GeTnlParams *q, NatFmt *f) {
++    const uint32_t o = q->vfmt[0], m = q->vfmt[1];
++    f->pos_off = (int)(o & 255u);
++    f->nrm_off = ((o >> 8) & 255u) == 255u ? -1 : (int)((o >> 8) & 255u);
++    f->tc_off = ((o >> 16) & 255u) == 255u ? -1 : (int)((o >> 16) & 255u);
++    f->col_off = (o >> 24) == 255u ? -1 : (int)(o >> 24);
++    f->pos_fmt = (int)(m & 15u); f->nrm_fmt = (int)((m >> 4) & 15u); f->tc_fmt = (int)((m >> 8) & 15u); f->col_fmt = (int)((m >> 12) & 15u);
++    f->w_fmt = (int)((m >> 16) & 15u); f->w_n = (int)((m >> 20) & 15u); f->w_off = (int)(q->vfmt[2] & 255u);
++}
++
++/* one guest vertex in the native layout (transform mode: positions and normals signed and scaled, uv and weights unsigned) */
++static inline int16_t nat_s16(float v) { v *= 32767.0f; return (int16_t)(v >= 32767.0f ? 32767 : v <= -32767.0f ? -32767 : (int)lrintf(v)); }
++static uint32_t nat_convert_raw(const uint8_t *src, uint32_t nv, uint32_t stride, const NatFmt *vf, GeNatVtx *dst) {
++    uint32_t amin = 255u;
++    for (uint32_t u = 0; u < nv; u++) {
++        const uint8_t *q = src + u * stride;
++        GeNatVtx o;
++        memset(&o, 0, sizeof o);
++        float p[3];
++        const uint8_t *pp = q + vf->pos_off;
++        if (vf->pos_fmt == 2) { int16_t t[3]; memcpy(t, pp, 6); for (int k = 0; k < 3; k++) p[k] = t[k] * (1.0f / 32768.0f); }
++        else if (vf->pos_fmt == 1) { for (int k = 0; k < 3; k++) p[k] = ((const int8_t *)pp)[k] * (1.0f / 128.0f); }
++        else memcpy(p, pp, 12);
++        o.x = p[0]; o.y = p[1]; o.z = p[2];
++        if (vf->nrm_off >= 0) {
++            const uint8_t *np = q + vf->nrm_off;
++            if (vf->nrm_fmt == 2) { int16_t t[3]; memcpy(t, np, 6); o.nx = t[0]; o.ny = t[1]; o.nz = t[2]; }   /* /32768 within 1/32767 */
++            else if (vf->nrm_fmt == 1) { const int8_t *t = (const int8_t *)np; o.nx = (int16_t)(t[0] * 256); o.ny = (int16_t)(t[1] * 256); o.nz = (int16_t)(t[2] * 256); }
++            else {   /* float: as it is while within 1 (texgen's unnormalized normal keeps its length), else its direction */
++                float n[3];
++                memcpy(n, np, 12);
++                float m = fmaxf(fabsf(n[0]), fmaxf(fabsf(n[1]), fabsf(n[2])));
++                if (!(m <= 1.0f)) { const float s = m > 0.0f && isfinite(m) ? 1.0f / m : 0.0f; n[0] *= s; n[1] *= s; n[2] *= s; }
++                o.nx = nat_s16(n[0]); o.ny = nat_s16(n[1]); o.nz = nat_s16(n[2]);
++            }
++        } else {
++            o.nz = 32767;   /* no normal: (0, 0, 1) */
++        }
++        if (vf->tc_off >= 0) {
++            const uint8_t *tp = q + vf->tc_off;
++            if (vf->tc_fmt == 2) { uint16_t t[2]; memcpy(t, tp, 4); o.u = t[0] * (1.0f / 32768.0f); o.v = t[1] * (1.0f / 32768.0f); }
++            else if (vf->tc_fmt == 1) { o.u = tp[0] * (1.0f / 128.0f); o.v = tp[1] * (1.0f / 128.0f); }
++            else { memcpy(&o.u, tp, 4); memcpy(&o.v, tp + 4, 4); }
++        }
++        if (vf->col_off >= 0) {
++            const uint8_t *cp = q + vf->col_off;
++            uint32_t r, g, b, a;
++            if (vf->col_fmt == 7) { r = cp[0]; g = cp[1]; b = cp[2]; a = cp[3]; }
++            else {
++                uint16_t c; memcpy(&c, cp, 2);
++                if (vf->col_fmt == 4) {
++                    const uint32_t r5 = c & 31u, g6 = (c >> 5) & 63u, b5 = (c >> 11) & 31u;
++                    r = (r5 << 3) | (r5 >> 2); g = (g6 << 2) | (g6 >> 4); b = (b5 << 3) | (b5 >> 2); a = 255u;
++                } else if (vf->col_fmt == 5) {
++                    const uint32_t r5 = c & 31u, g5 = (c >> 5) & 31u, b5 = (c >> 10) & 31u;
++                    r = (r5 << 3) | (r5 >> 2); g = (g5 << 3) | (g5 >> 2); b = (b5 << 3) | (b5 >> 2); a = (c & 0x8000u) ? 255u : 0u;
++                } else {
++                    r = (c & 15u) * 17u; g = ((c >> 4) & 15u) * 17u; b = ((c >> 8) & 15u) * 17u; a = ((c >> 12) & 15u) * 17u;
++                }
++            }
++            o.rgba = r | g << 8 | b << 16 | a << 24;
++            if (a < amin) amin = a;
++        }
++        if (vf->w_n) {
++            const uint8_t *wp = q + vf->w_off;
++            for (int k = 0; k < vf->w_n && k < GE_TNL_MAX_WEIGHTS; k++) {
++                if (vf->w_fmt == 1) o.w[k] = (uint16_t)(wp[k] * 256u);
++                else if (vf->w_fmt == 2) memcpy(&o.w[k], wp + 2 * k, 2);
++                else {
++                    float f; memcpy(&f, wp + 4 * k, 4);
++                    f *= 32768.0f;
++                    o.w[k] = (uint16_t)(f >= 65535.0f ? 65535 : f > 0.0f ? (int)lrintf(f) : 0);
++                }
++            }
++        }
++        memcpy(&dst[u], &o, sizeof o);
++    }
++    return amin;
++}
++/* records ge.c decoded (a morphing PRIM, a patch, a range not in one span) in the native layout */
++static uint32_t nat_convert_refs(const GeTnlVtx *src, uint32_t nv, GeNatVtx *dst) {
++    uint32_t amin = 255u;
++    for (uint32_t u = 0; u < nv; u++) {
++        const GeTnlVtx *v = &src[u];
++        GeNatVtx o;
++        memset(&o, 0, sizeof o);
++        o.x = v->x; o.y = v->y; o.z = v->z;
++        float n[3] = { v->nx, v->ny, v->nz };
++        const float m = fmaxf(fabsf(n[0]), fmaxf(fabsf(n[1]), fabsf(n[2])));
++        if (m == 0.0f) n[2] = 1.0f;   /* none: (0, 0, 1) */
++        else if (!(m <= 1.0f)) { const float s = isfinite(m) ? 1.0f / m : 0.0f; n[0] *= s; n[1] *= s; n[2] *= s; }
++        o.nx = nat_s16(n[0]); o.ny = nat_s16(n[1]); o.nz = nat_s16(n[2]);
++        o.u = v->u; o.v = v->v;
++        o.rgba = v->rgba;
++        if (v->rgba >> 24 < amin) amin = v->rgba >> 24;
++        for (int k = 0; k < GE_TNL_MAX_WEIGHTS; k++) {
++            const float f = v->w[k] * 32768.0f;
++            o.w[k] = (uint16_t)(f >= 65535.0f ? 65535 : f > 0.0f ? (int)lrintf(f) : 0);
++        }
++        memcpy(&dst[u], &o, sizeof o);
++    }
++    return amin;
++}
++
++/* the record psp_tnl.vert reads: GeTnlParams's values with the matrices folded (in double); returns the bytes to store (its
++ * bones past the weights left out) */
++static inline uint32_t nat_clamp8(uint32_t v) { return v > 0x7FFFFFFFu ? 0u : v > 255u ? 255u : v; }   /* an int's clamp to 0..255 */
++static uint32_t nat_record(const GeTnlParams *q, GeNatRecord *r) {
++    memset(r, 0, GE_NAT_RECORD_FIXED);
++    double W[4][4] = { { 0 } }, V[4][4] = { { 0 } }, P[4][4], M[4][4] = { { 0 } }, VW[4][4], PVW[4][4], S[4][4];
++    for (int a = 0; a < 3; a++)
++        for (int c = 0; c < 4; c++) { W[a][c] = q->world[3 * c + a]; V[a][c] = q->view[3 * c + a]; }
++    W[3][3] = V[3][3] = 1.0;
++    for (int a = 0; a < 4; a++)
++        for (int c = 0; c < 4; c++) P[a][c] = q->proj[4 * c + a];
++    /* clip to the screen's homogeneous pixels: X = x vxs + (vxc - offx) w, Y likewise, Z = z vzs + vzc w */
++    M[0][0] = q->vp[0]; M[0][3] = (double)q->vp[3] - q->off[0];
++    M[1][1] = q->vp[1]; M[1][3] = (double)q->vp[4] - q->off[1];
++    M[2][2] = q->vp[2]; M[2][3] = q->vp[5];
++    M[3][3] = 1.0;
++#define MUL4(O, A, B) for (int i_ = 0; i_ < 4; i_++) for (int j_ = 0; j_ < 4; j_++) \
++        O[i_][j_] = A[i_][0] * B[0][j_] + A[i_][1] * B[1][j_] + A[i_][2] * B[2][j_] + A[i_][3] * B[3][j_]
++    MUL4(VW, V, W);
++    MUL4(PVW, P, VW);
++    MUL4(S, M, PVW);
++#undef MUL4
++    for (int a = 0; a < 4; a++) {
++        if (a < 3) for (int c = 0; c < 4; c++) r->world[a][c] = (float)W[a][c];
++        for (int c = 0; c < 4; c++) r->screen[a][c] = (float)S[a][c];
++        r->viewz[a] = (float)VW[2][a];
++    }
++    r->tex[0] = q->tex[0] * q->tex[4]; r->tex[1] = q->tex[1] * q->tex[5];
++    r->tex[2] = q->tex[2] * q->tex[4]; r->tex[3] = q->tex[3] * q->tex[5];
++    r->texwh[0] = q->tex[4]; r->texwh[1] = q->tex[5];
++    r->fog[0] = q->fog[0]; r->fog[1] = q->fog[1]; r->fog[2] = q->fog[2];
++    const uint32_t w = q->weights > 8u ? 8u : q->weights;
++    uint32_t f = (q->lighting ? GE_NAT_LIT : 0u) | ((q->vfmt[0] >> 24) == 0xFFu ? GE_NAT_NOCOLOR : 0u) |
++                 (q->texmap & 3u) << GE_NAT_TMAP_SHIFT | ((q->texmap >> 8) & 3u) << GE_NAT_TSRC_SHIFT |
++                 (q->fog_mode & 3u) << GE_NAT_FOG_SHIFT;
++    if (q->lighting) {
++        if (q->mat_update & 1u) f |= GE_NAT_MATAMB;
++        if (q->mat_update & 2u) f |= GE_NAT_MATDIF;
++        if (q->mat_update & 4u) f |= GE_NAT_MATSPE;
++    }
++    r->cfg[0] = w; r->cfg[1] = f; r->cfg[2] = q->absent_color;
++    r->cfg[3] = nat_clamp8(q->lit_alpha);
++    for (int ch = 0; ch < 3; ch++) {
++        r->mat_amb[ch] = q->mat_amb[ch]; r->mat_dif[ch] = q->mat_dif[ch]; r->mat_spe[ch] = q->mat_spe[ch];
++        r->emissive[ch] = q->emissive[ch]; r->amb[ch] = q->amb[ch];
++    }
++    r->mat_spe[3] = q->spec_coef;
++    r->amb[3] = (float)nat_clamp8(q->amb_alpha) / 255.0f;
++    if (q->lighting) {
++        /* directional diffuse lights (the usual): two small matrices, the ambient parts summed; else the general loop over the
++         * lights on, packed */
++        int on = 0, simple = 1;
++        for (int l = 0; l < GE_TNL_LIGHTS; l++) {
++            const GeTnlLight *s = &q->light[l];
++            if (!s->on) continue;
++            on++;
++            if (s->point || (s->comp & 3u) != 0u) simple = 0;
++        }
++        if (on && simple) {
++            f |= GE_NAT_DIRL;
++            for (int l = 0; l < GE_TNL_LIGHTS; l++) {
++                const GeTnlLight *s = &q->light[l];
++                if (!s->on) continue;
++                for (int ch = 0; ch < 3; ch++) {
++                    r->ldir[ch][l] = s->l[ch];
++                    r->ldif[ch][l] = s->dcol[ch];
++                    r->amb[ch] += s->acol[ch];
++                }
++            }
++        } else if (on) {
++            f |= GE_NAT_GENL | (uint32_t)on << GE_NAT_NLIGHT_SHIFT;
++            int n = 0;
++            for (int l = 0; l < GE_TNL_LIGHTS; l++) {
++                const GeTnlLight *s = &q->light[l];
++                if (!s->on) continue;
++                GeNatLight *o = &r->light[n++];
++                for (int ch = 0; ch < 3; ch++) {
++                    o->pos[ch] = s->l[ch]; o->acol[ch] = s->acol[ch]; o->dcol[ch] = s->dcol[ch]; o->scol[ch] = s->scol[ch];
++                    o->att[ch] = s->att[ch];
++                }
++                o->pos[3] = s->point ? 2.0f : 1.0f;
++                o->dcol[3] = (float)(s->comp & 3u);
++            }
++        }
++        if (on) f |= GE_NAT_NORMAL;
++    }
++    if ((q->texmap & 3u) == 2u || ((q->texmap & 3u) == 1u && ((q->texmap >> 8) & 3u) >= 2u)) f |= GE_NAT_NORMAL;
++    r->cfg[1] = f;
++    for (int a = 0; a < 3; a++)
++        for (int c = 0; c < 4; c++) r->tgen[a][c] = q->tgen[3 * c + a];
++    for (int a = 0; a < 3; a++) { r->env[0][a] = q->env[a]; r->env[1][a] = q->env[3 + a]; }
++    for (uint32_t b = 0; b < w; b++)
++        for (int a = 0; a < 3; a++)
++            for (int c = 0; c < 4; c++) r->bone[b][a][c] = q->bone[12 * b + 3 * c + a];
++    return GE_NAT_RECORD_FIXED + w * (uint32_t)sizeof(r->bone[0]);
++}
++
++/* the cache: entries by (address, bytes, vertex type), open addressing; cleared when half full */
++typedef struct { const uint8_t *src; uint32_t bytes, vf0, vf1, vf2, voff, epoch; uint64_t hash; uint8_t used, gen, amin, changes, same; } NatEnt;
++#define NAT_TABLE 16384u
++static NatEnt s_nat[NAT_TABLE];
++static uint32_t s_nat_n;
++static struct { uint32_t w, epoch; uint64_t last_use; } s_arena[2];
++static int s_arena_cur;
++static unsigned long s_nat_hits, s_nat_converts, s_nat_draw_converts, s_nat_switches, s_nat_clears;
++static uint64_t s_nat_hash_bytes;
++
++/* the arena's other half taken, empty, once the GPU is done with every draw that read it: every range converted again on its next
++ * use, in draw order */
++static void arena_switch(void) {
++    const int o = s_arena_cur ^ 1;
++    for (int tries = 0; gegpu_ring_free(0) < s_arena[o].last_use; tries++) {
++        if (tries == 2) {
++            fprintf(stderr, "ge: the vertex cache's arena stays in use with the GPU idle: stopping\n");
++            abort();
++        }
++        split_room();
++    }
++    s_arena[o].epoch++;
++    s_arena[o].w = 0;
++    s_arena[o].last_use = 0;
++    s_arena_cur = o;
++    s_nat_switches++;
++}
++/* At a present: when the renderer refused many merges for their vertices' span (the ranges first converted in another order:
++ * a model seen on an earlier screen), the arena laid out again in this frame's draw order, at most every two seconds */
++static unsigned long s_nat_frames, s_nat_relayout_at, s_nat_relayouts;
++static uint64_t s_nat_rejects_seen;
++static void nat_frame_end(void) {
++    if (s_rg_on <= 0 || !gegpu_span_rejects) return;
++    s_nat_frames++;
++    const uint64_t r = gegpu_span_rejects(), d = r - s_nat_rejects_seen;
++    s_nat_rejects_seen = r;
++    if (d >= 32u && s_nat_frames - s_nat_relayout_at >= 120u) {
++        arena_switch();
++        s_nat_relayout_at = s_nat_frames;
++        s_nat_relayouts++;
++    }
++}
++
++/* bytes in the arena's current half (a vertex's number from region 2's start in *voff, the half in *gen); 0: larger than half */
++static int arena_alloc(uint32_t bytes, uint32_t *voff, int *gen) {
++    const uint32_t half = s_rg_size[3] / 2u;
++    if (bytes > half) return 0;
++    if (s_arena[s_arena_cur].w + bytes > half) arena_switch();
++    *gen = s_arena_cur;
++    *voff = (s_rg_size[2] + (uint32_t)s_arena_cur * half + s_arena[s_arena_cur].w) / (uint32_t)sizeof(GeNatVtx);
++    s_arena[s_arena_cur].w += bytes;
++    return 1;
++}
++/* nv vertices for this draw in region 2: their first's number, their ring position in *pos */
++static uint32_t nat_transient(uint32_t nv, uint64_t *pos) {
++    *pos = rg_alloc(2, nv * (uint32_t)sizeof(GeNatVtx), 16u);
++    s_nat_draw_converts++;
++    return (uint32_t)(*pos % s_rg_size[2]) / (uint32_t)sizeof(GeNatVtx);
++}
++static GeNatVtx *nat_ptr(uint32_t voff) { return (GeNatVtx *)(s_rg_map + s_rg_base[2]) + voff; }
++
++/* a guest vertex range's native vertices: the cache's (gen set) or this draw's (in region 2: *tpos set) */
++static uint32_t nat_range(const GeTnlParams *q, const uint8_t *vb, uint32_t nv, uint32_t stride, uint32_t *amin, int *gen,
++                          uint64_t *tpos) {
++    const uint32_t bytes = nv * stride, vf0 = q->vfmt[0], vf1 = q->vfmt[1], vf2 = q->vfmt[2];
++    const uint64_t h = nat_hash(vb, bytes);
++    s_nat_hash_bytes += bytes;
++    *gen = -1;
++    const uintptr_t a = (uintptr_t)vb;
++    const uint32_t k0 = ((uint32_t)a * 2654435761u ^ (uint32_t)(a >> 32) ^ bytes * 40503u ^ vf1 ^ vf2 * 31u) & (NAT_TABLE - 1u);
++    uint32_t k = k0;
++    NatEnt *e = NULL;
++    for (uint32_t probe = 0; probe < NAT_TABLE; probe++, k = (k + 1u) & (NAT_TABLE - 1u)) {
++        NatEnt *c = &s_nat[k];
++        if (!c->used) { e = c; break; }
++        if (c->src == vb && c->bytes == bytes && c->vf0 == vf0 && c->vf1 == vf1 && c->vf2 == vf2) { e = c; break; }
++    }
++    if (!e || (!e->used && s_nat_n >= NAT_TABLE / 2u)) {   /* the table half full: begin again */
++        memset(s_nat, 0, sizeof s_nat);
++        s_nat_n = 0;
++        s_nat_clears++;
++        e = &s_nat[k0];
++    }
++    if (!e->used) {
++        memset(e, 0, sizeof *e);
++        e->used = 1; e->src = vb; e->bytes = bytes; e->vf0 = vf0; e->vf1 = vf1; e->vf2 = vf2; e->hash = h; e->epoch = UINT32_MAX;
++        s_nat_n++;
++    } else if (e->hash != h) {
++        e->hash = h;
++        e->epoch = UINT32_MAX;
++        e->same = 0;
++        if (e->changes < 255u) e->changes++;
++    } else if (e->gen == s_arena_cur && e->epoch == s_arena[s_arena_cur].epoch) {
++        /* only the current half's: the other is left to the GPU to finish with, so taking it back never waits */
++        *gen = e->gen;
++        *amin = e->amin;
++        s_nat_hits++;
++        return e->voff;
++    } else if (e->same < 255u) {
++        e->same++;
++    }
++    NatFmt f;
++    nat_fmt(q, &f);
++    /* a range the game rewrites (changed twice, not the same for eight draws since): converted for this draw only */
++    uint32_t voff;
++    int g;
++    if ((e->changes >= 2u && e->same < 8u) || !arena_alloc(nv * (uint32_t)sizeof(GeNatVtx), &voff, &g)) {
++        const uint32_t v = nat_transient(nv, tpos);
++        *amin = nat_convert_raw(vb, nv, stride, &f, nat_ptr(v));
++        return v;
++    }
++    e->amin = (uint8_t)nat_convert_raw(vb, nv, stride, &f, nat_ptr(voff));
++    e->voff = voff; e->gen = (uint8_t)g; e->epoch = s_arena[g].epoch;
++    if (e->changes > 1u) e->changes = 1u;
++    s_nat_converts++;
++    *gen = g;
++    *amin = e->amin;
++    return voff;
++}
++
++/* the lowest alpha psp_tnl.vert gives the PRIM's vertices, from the record and the vertices' lowest (renderer's alpha proof) */
++static uint32_t nat_alpha_min(const GeTnlParams *q, uint32_t vmin) {
++    if (q->lighting && !(q->mat_update & 1u)) return nat_clamp8(q->lit_alpha);
++    uint32_t m = (q->vfmt[0] >> 24) == 0xFFu ? q->absent_color >> 24 : vmin;
++    if (q->lighting) m = (m * nat_clamp8(q->amb_alpha) + 127u) / 255u;
++    return m;
++}
++
++static GeNatVtx *s_nat_tmp;
++static uint32_t s_nat_tmp_cap;
++/* A T&L PRIM into the ring: its vertices native (the cache's, or converted for it), its record native, its indices those vertices'
++ * numbers; the back gets the draw */
 +static int split_tnl_ring(const GeTnlPrim *p) {
 +    split_state();
 +    tnl_mix_note(p);
-+    const uint32_t nv = p->ntri * 3u, nr = p->nrefs;
-+    const uint64_t half = s_rg_size[1] / 2u;
-+    /* the record: again when it differs, or before the ring comes round to it */
-+    if (!s_rg_par_valid || p->params_id == 0u || p->params_id != s_rg_par_id || s_rg_w[1] - s_rg_par_pos > half) {
-+        const uint64_t pos = rg_alloc(1, (uint32_t)sizeof(GeTnlParams), s_rg_align);
-+        memcpy(rg_ptr(1, pos), p->params, sizeof(GeTnlParams));
-+        ge_tnl_vcfg(p->params, s_rg_vcfg);   /* the record's vertex configuration, with it */
-+        s_rg_par_pos = pos;
-+        s_rg_par_id = p->params_id;
-+        s_rg_par_valid = 1;
++    const GeTnlParams *pp = p->params;
++    const uint32_t n = p->ntri * 3u, nv = p->nrefs, stride = p->vtx_stride;
++    const uint32_t *tri = p->tri;
++    const int refs = p->raw == (const uint8_t *)s_tnl_refs;   /* ge.c's records (a morphing PRIM, a patch), else the guest's bytes */
++    if (p->vtx_off || !stride || (!refs && p->raw_bytes < nv * stride)) {
++        fprintf(stderr, "ge: GPU T&L: a PRIM without one vertex stride (%u vertices): stopping\n", nv);
++        abort();
 +    }
-+    uint64_t lo1 = s_rg_par_pos;
-+    /* the raw vertices: within one run, a range an earlier PRIM's copy holds is read there */
-+    const int ours = p->raw == (const uint8_t *)s_tnl_refs;
-+    uint64_t rawpos = UINT64_MAX;
-+    if (!ours)
-+        for (int k = 0; k < 4; k++) {
-+            const uint8_t *r = s_rg_recent[k].raw;
-+            if (r && s_rg_recent[k].run == g_ge_run_gen && p->raw >= r && p->raw + p->raw_bytes <= r + s_rg_recent[k].bytes &&
-+                s_rg_w[1] - s_rg_recent[k].pos < half) {
-+                rawpos = s_rg_recent[k].pos + (uint64_t)(p->raw - r);
-+                break;
++    /* 1. the vertices */
++    uint32_t voff, vcount = nv, vmin = 255u;
++    int gen = -1;
++    uint64_t tpos = UINT64_MAX;
++    if (p->flat) {   /* each triangle its own three vertices, the first's normal and colour on all three */
++        if (!tnl_grow((void **)&s_nat_tmp, &s_nat_tmp_cap, nv, sizeof(GeNatVtx))) {
++            fprintf(stderr, "ge: GPU T&L: out of memory for a flat PRIM of %u vertices: stopping\n", nv);
++            abort();
++        }
++        NatFmt f;
++        nat_fmt(pp, &f);
++        vmin = refs ? nat_convert_refs(s_tnl_refs, nv, s_nat_tmp) : nat_convert_raw(p->raw, nv, stride, &f, s_nat_tmp);
++        voff = nat_transient(n, &tpos);
++        GeNatVtx *o = nat_ptr(voff);
++        for (uint32_t k = 0; k < n; k += 3u) {
++            const GeNatVtx *pv = &s_nat_tmp[tri[k]];
++            for (uint32_t j = 0; j < 3u; j++) {
++                GeNatVtx v = s_nat_tmp[tri[k + j]];
++                v.nx = pv->nx; v.ny = pv->ny; v.nz = pv->nz; v.rgba = pv->rgba;
++                memcpy(&o[k + j], &v, sizeof v);
 +            }
 +        }
-+    if (rawpos == UINT64_MAX) {
-+        rawpos = rg_alloc(1, p->raw_bytes, 4u);
-+        memcpy(rg_ptr(1, rawpos), p->raw, p->raw_bytes);
-+        if (!ours) {
-+            s_rg_recent[s_rg_next].raw = p->raw;
-+            s_rg_recent[s_rg_next].bytes = p->raw_bytes;
-+            s_rg_recent[s_rg_next].run = g_ge_run_gen;
-+            s_rg_recent[s_rg_next].pos = rawpos;
-+            s_rg_next = (s_rg_next + 1) & 3;
-+        }
++        vcount = n;
++    } else if (!refs) {
++        voff = nat_range(pp, p->raw, nv, stride, &vmin, &gen, &tpos);
++    } else {
++        voff = nat_transient(nv, &tpos);
++        vmin = nat_convert_refs(s_tnl_refs, nv, nat_ptr(voff));
 +    }
-+    if (rawpos < lo1) lo1 = rawpos;
-+    /* the corners (psp_tnl.vert's vertex input: the vertex's byte offset in the ring, a record index it no longer reads) */
-+    const uint64_t cpos = rg_alloc(2, nr * 8u, 8u);
-+    {
-+        uint32_t *c = rg_ptr(2, cpos);
-+        const uint32_t roff = s_rg_base[1] + (uint32_t)(rawpos % s_rg_size[1]);
-+        if (p->vtx_off)
-+            for (uint32_t u = 0; u < nr; u++) { c[2u * u] = roff + p->vtx_off[u]; c[2u * u + 1u] = 0u; }
-+        else {
-+            const uint32_t st = p->vtx_stride;
-+            for (uint32_t u = 0; u < nr; u++) { c[2u * u] = roff + u * st; c[2u * u + 1u] = 0u; }
-+        }
++    const uint32_t params_id = p->params_id;
++    /* 2. the record: again when it differs, or before the ring comes round to it */
++    const uint64_t half = s_rg_size[1] / 2u;
++    if (!s_rg_par_valid || params_id == 0u || params_id != s_rg_par_id || s_rg_w[1] - s_rg_par_pos > half) {
++        GeNatRecord rec;
++        const uint32_t bytes = nat_record(pp, &rec);
++        const uint64_t pos = rg_alloc(1, bytes, s_rg_align);
++        memcpy(rg_ptr(1, pos), &rec, bytes);
++        s_rg_par_pos = pos;
++        s_rg_par_id = params_id;
++        s_rg_par_valid = 1;
 +    }
-+    /* the indices: into the corners, contiguous with the PRIM before */
-+    const uint64_t ipos = rg_alloc(0, nv * 4u, 4u);
++    /* 3. the indices: each vertex's number from region 2's start */
++    const uint64_t ipos = rg_alloc(0, n * 4u, 4u);
 +    {
 +        uint32_t *ix = rg_ptr(0, ipos);
-+        const uint32_t cb = rg_off(2, cpos) / 8u;
-+        const uint32_t *t = p->tri;
-+        for (uint32_t k = 0; k < nv; k++) ix[k] = cb + t[k];
++        if (p->flat) for (uint32_t k = 0; k < n; k++) ix[k] = voff + k;
++        else for (uint32_t k = 0; k < n; k++) ix[k] = voff + tri[k];
 +    }
++    if (gen >= 0) s_arena[gen].last_use = s_rg_w[0];   /* the half is read until this draw is done */
 +    SplitTnlR *r = split_reserve(K_TNLR, sizeof *r);
 +    memcpy(r->box, p->box, sizeof r->box);
 +    r->ntri = p->ntri;
-+    r->nrefs = nr;
++    r->nrefs = vcount;
 +    r->first = rg_off(0, ipos) / 4u;
 +    r->param = rg_off(1, s_rg_par_pos);
-+    r->corner = rg_off(2, cpos) / 8u;
-+    r->amin = ge.atest_enable ? tnl_alpha_min(p) : 0u;   /* no test, nothing to prove */
-+    memcpy(r->vcfg, s_rg_vcfg, sizeof r->vcfg);
++    r->voff = voff;
++    r->amin = ge.atest_enable ? nat_alpha_min(pp, vmin) : 0u;   /* no test, nothing to prove */
 +    r->lo[0] = ipos;
-+    r->lo[1] = lo1;
-+    r->lo[2] = cpos;
++    r->lo[1] = s_rg_par_pos;
++    r->lo[2] = tpos != UINT64_MAX ? tpos : s_rg_w[2];
 +    r->end[0] = s_rg_w[0];
 +    r->end[1] = s_rg_w[1];
 +    r->end[2] = s_rg_w[2];
 +    split_commit();
++    {   /* (dev) DSP_NATSTATS=1: the cache's work every 10 s */
++        static int on = -1;
++        static uint64_t from;
++        if (on < 0) on = getenv("DSP_NATSTATS") != NULL;
++        if (on) {
++            struct timespec ts;
++            clock_gettime(CLOCK_MONOTONIC, &ts);
++            const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++            if (!from) from = now;
++            if (now - from >= 10000000000ull) {
++                fprintf(stderr, "NATSTATS 10 s: %lu ranges from the cache, %lu converted into it, %lu converted for one draw, %.1f MB "
++                        "hashed; %u entries, %lu arena switches (%lu to lay it out again), %lu table clears\n", s_nat_hits, s_nat_converts,
++                        s_nat_draw_converts, (double)s_nat_hash_bytes / 1e6, s_nat_n, s_nat_switches, s_nat_relayouts, s_nat_clears);
++                s_nat_hits = s_nat_converts = s_nat_draw_converts = 0;
++                s_nat_hash_bytes = 0;
++                from = now;
++            }
++        }
++    }
 +    return 1;
 +}
 +
 +static int split_tnl(const GeTnlPrim *p) {
 +    if (s_rg_on < 0) {
-+        uint32_t ib = 0, db = 0, cb = 0;
-+        s_rg_on = gegpu_ring_get && gegpu_ring_free && gegpu_ring_room && gegpu_ring_get(&s_rg_map, &ib, &db, &cb, &s_rg_align);
-+        s_rg_size[0] = ib;
-+        s_rg_size[1] = db;
-+        s_rg_size[2] = cb;
-+        s_rg_base[0] = 0u;
-+        s_rg_base[1] = ib;
-+        s_rg_base[2] = ib + db;
++        uint32_t size[4] = { 0, 0, 0, 0 };
++        s_rg_on = gegpu_ring_get && gegpu_ring_free && gegpu_ring_room && gegpu_ring_get(&s_rg_map, size, &s_rg_align);
++        uint32_t base = 0;
++        for (int g = 0; g < 4; g++) { s_rg_size[g] = size[g]; s_rg_base[g] = base; base += size[g]; }
 +    }
 +    if (s_rg_on) return split_tnl_ring(p);
 +    split_state();
@@ -1942,6 +2332,7 @@ index daf2aead..69a6320f 100644
 +
 +/* (ge_worker.c) `fn` with a copy of `arg` on the back, after everything posted before; frame_end: a present (dev timing) */
 +void ge_split_post(void (*fn)(const void *), const void *arg, uint32_t bytes, int frame_end) {
++    if (frame_end) nat_frame_end();
 +    SplitPost *r = split_reserve(K_POST, (uint32_t)sizeof *r + bytes);
 +    r->fn = fn;
 +    r->frame_end = (uint32_t)frame_end;
@@ -2037,9 +2428,8 @@ index daf2aead..69a6320f 100644
 +        p.ring = 1;
 +        p.ring_first = r->first;
 +        p.ring_param = r->param;
-+        p.ring_corner = r->corner;
++        p.nat_voff = r->voff;
 +        p.amin = r->amin;
-+        memcpy(p.vcfg, r->vcfg, sizeof p.vcfg);
 +        memcpy(p.ring_lo, r->lo, sizeof p.ring_lo);
 +        memcpy(p.ring_end, r->end, sizeof p.ring_end);
 +        if (!s_real->tnl_prim(&p)) split_declined("a T&L PRIM");

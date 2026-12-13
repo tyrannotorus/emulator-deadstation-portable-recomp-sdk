@@ -185,14 +185,6 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 		features.logicOp = physicalDevice.getFeatures().logicOp;
 		if (getenv("DSP_OCCQ"))	// (dev) the GE's per-draw pixel counts (ge_gpu.c OCCQ)
 			features.occlusionQueryPrecise = physicalDevice.getFeatures().occlusionQueryPrecise;	// the PSP's logic op (patches/nakagawa/0006)
-		// (the PSP SDK) clip distances: the GE's renderer clips the PSP's depth range as geometry, not as a fragment discard that
-		// turns a tile GPU's hidden surface removal off (the GE8300 clips them in its tiler; Mali v7 lowers them to a discard)
-		features.shaderClipDistance = physicalDevice.getFeatures().shaderClipDistance;
-		if (!features.shaderClipDistance)
-		{
-			error = "Vulkan: the GPU has no clip distances";
-			return false;
-		}
 
 		dualSrc = features.dualSrcBlend;
 		rasterOrder = rasterOrderable;

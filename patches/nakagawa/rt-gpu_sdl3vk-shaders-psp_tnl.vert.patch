@@ -1,15 +1,46 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-index 5d24f2e6..f03dc50a 100644
+index 5d24f2e6..6f8d2548 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
 +++ b/src/rt/gpu_sdl3vk/shaders/psp_tnl.vert
-@@ -34,20 +34,65 @@
-  *     operands and quotients as well.
-  *   - Constants that C folds (1.0f/255.0f) are their float bit patterns. */
+@@ -3,547 +3,155 @@
+ // Copyright (C) 2025-2026 the psp-recomp authors
+ // Copyright (C) 2026 the Nakagawa Recomp authors
+ // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
+-// Translates src/rt/ge.c's transform and lighting (decode_model_vtx skinning, transform_model_vtx_clip,
+-// light_vertex, project_cvtx) and ge_gpu.c's put_vert into GLSL.
+-// Modified by Nakagawa Recomp contributors, 2026-10-31.
++// Modified by Nakagawa Recomp contributors, 2026-12-13.
+ // See NOTICE.md for upstream lineage and modification provenance.
+ // Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
+ // Copyright (c) 2012- PPSSPP Project and contributors
  
+-/* PSP GE vertex stage with transform and lighting (#318). The CPU path (psp.vert) receives
+- * vertices ge.c already transformed and lit; this stage receives the decoded model-space vertex
+- * (ge_shared.h GeTnlVtx) and the PRIM's parameter record (GeTnlParams) and computes the same
+- * values: skinning (decode_model_vtx), world, view and projection, fog and texture coordinates
+- * (transform_model_vtx_clip), light_vertex (its specular and powered-diffuse power with ge_powf,
+- * the same text as ge.c's), the perspective divide and viewport (project_cvtx)
+- * and the backend's vertex capture (put_vert: the 28.4 snap and the colour clamp). ge.c offers
+- * a PRIM here only when no vertex can be clipped, dropped or non-finite, so there is no
+- * acceptance step.
+- *
+- * Bit-exact by construction, under the contract ge.c checks (every input 0 or normal, of
+- * magnitude 2^-40..2^40):
+- *   - Vulkan rounds add, subtract and multiply correctly, and every result here is `precise`
+- *     (no contraction into fused multiply-add), evaluated in C's left-to-right order. The CPU
+- *     reference is built for baseline x86-64, which has no fused multiply-add either.
+- *   - Intermediate values can still be subnormal (a squared length of a small transformed
+- *     normal, by cancellation or scale), which the CPU keeps. The DenormPreserve execution mode
+- *     (SPV_KHR_float_controls) keeps them here too; the backend runs this stage only on a device
+- *     that reports shaderDenormPreserveFloat32.
+- *   - Division and square root are not correctly rounded in Vulkan, so div_rn and sqrt_rn
+- *     compute them exactly in integer arithmetic, rounding to nearest even, for subnormal
+- *     operands and quotients as well.
+- *   - Constants that C folds (1.0f/255.0f) are their float bit patterns. */
+-
 -#extension GL_EXT_spirv_intrinsics : require
 -spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
-+/* no DenormPreserve: the GPU's own subnormal handling (the GE8300 lacks the mode) */
- 
+-
 -layout(location = 0) in vec3  in_pos;
 -layout(location = 1) in vec3  in_nrm;
 -layout(location = 2) in vec2  in_uv;
@@ -17,169 +48,59 @@ index 5d24f2e6..f03dc50a 100644
 -layout(location = 4) in vec4  in_w0;
 -layout(location = 5) in vec4  in_w1;
 -layout(location = 6) in uint  in_param;    /* record index, relative to gl_InstanceIndex */
-+/* a triangle corner: its vertex's byte offset in the raw vertex bytes (binding 1), and its
-+ * record; the vertex is decoded here by the record's format (P_VFMT), as ge.c's read_pos/nrm/tc/color/weights would */
-+layout(location = 0) in uint  in_off;
-+layout(location = 1) in uint  in_param;    /* record index, relative to gl_InstanceIndex */
-+vec3  in_pos;
-+vec3  in_nrm;
-+vec2  in_uv;
-+uvec4 in_color;
-+vec4  in_w0;
-+vec4  in_w1;
- 
- /* GeTnlParams, as 32-bit words. Offsets (in words) follow the C struct. */
+-
+-/* GeTnlParams, as 32-bit words. Offsets (in words) follow the C struct. */
 -layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; } tnl;
 -#define P_WORDS    247
-+/* a draw's one record as a uniform buffer (a dynamic offset a draw): its matrices, bones and lights
-+ * read once a draw into the GPU's shared registers, not from memory at every vertex (~10 ms a frame of the GE8300's vertex work) */
-+layout(std140, set = 1, binding = 0) uniform TnlParams { uvec4 words[68]; } tnl;   /* P_WORDS / 4 */
-+layout(std430, set = 1, binding = 1) readonly buffer TnlRaw { uint raw[]; } tnlraw;
-+/* Vert+ (psp.vert's): k_vpad rows above and below the guest's 272 in every target */
-+layout(constant_id = 10) const float k_vpad = 0.0;
-+layout(constant_id = 11) const float k_yscale = 1.0 / 136.0;
-+/* psp.frag's push constants up to texsize: cfg x = texfunc | flags << 8 (F_PERSP 16: the depth range), z, w = minz, maxz;
-+ * texsize xy the texture's size, zw the texel offset (k_uvnorm) */
-+layout(push_constant) uniform PCV { ivec4 cfg; vec4 texenv; vec4 fogcol; vec4 texsize; } pcv;
-+/* (dev, DSP_SIMPLE_TNL=1) the position through the three matrices and nothing else: the T&L's own cost measured by its absence */
-+layout(constant_id = 12) const bool k_simple_tnl = false;
-+/* The vertex configuration (ge_shared.h ge_tnl_vcfg) as constants, not the record's words: each pipeline is compiled with only
-+ * the decode, bones and lights its draws use (a GPU runs a uniform branch's both sides when it predicates it). k_vf0: the
-+ * format's offsets (vfmt[0]); k_vf1: its formats (bits 0-23), the weights' offset (24-31); k_mode: weights (0-3), lit (4),
-+ * material update (5-7), texture map (8-9) and source (10-11), fog mode (12-13), light l on, point, components (16 + 4l). */
-+layout(constant_id = 13) const uint k_vf0 = 0xFFFFFFFFu;
-+layout(constant_id = 14) const uint k_vf1 = 0u;
-+layout(constant_id = 15) const uint k_mode = 0u;
-+/* psp.frag's flags (its k_cfg >> 8; -1: all): only the outputs the pipeline's fragment shader reads are written (textured:
-+ * v_uv; fog: v_fog; flat shading: v_color_flat, else v_color). v_rw and v_uvbox never (psp.frag's k_tnl). */
-+layout(constant_id = 16) const int k_fflags = -1;
-+/* The general pipeline (k_vf0 left all ones; ge_gpu.c makes it before the game starts): the configuration read from the draw's own
-+ * record, as ge_shared.h ge_tnl_vcfg makes it, so one pipeline draws every vertex format, skinning, lighting, texture map and fog.
-+ * A specialized pipeline's constants fold VF0, VF1 and MODE back to its own. */
-+const bool k_gen = k_vf0 == 0xFFFFFFFFu;
-+uint g_vf0, g_vf1, g_mode;
-+#define VF0  (k_gen ? g_vf0 : k_vf0)
-+#define VF1  (k_gen ? g_vf1 : k_vf1)
-+#define MODE (k_gen ? g_mode : k_mode)
-+/* psp.frag's k_uvnorm, from the same flags: textured, no per-fragment level of detail (it differentiates texel units), no scaled
-+ * copy, not clear mode. v_uv then leaves here as the sampler's own coordinate, (u, v) plus the texel offset over the texture's
-+ * size, instead of every pixel adding and dividing (an affine map of an attribute commutes with its interpolation) */
-+/* (main's first local: see psp.frag on glslang and constants made with &&) */
-+/* the PSP's depth range as two clip planes: the GPU clips the geometry, no fragment discards (a tile GPU's hidden surface
-+ * removal stays on) */
-+out float gl_ClipDistance[2];
-+#define P_WORDS    272   /* with texgen (19 words), the vertex format (4) and cull (2) */
-+#define P_CULL     270
-+#define P_NAN      271
-+#define P_VFMT     266
-+#define P_ABSENT   269
-+#define P_TGEN     247
-+#define P_TEXMAP   259
-+#define P_ENV      260
- #define P_WORLD    0
- #define P_VIEW     12
- #define P_PROJ     24
-@@ -71,17 +116,90 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
- #define P_LIGHT    175
- #define L_WORDS    18     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3] */
- 
+-#define P_WORLD    0
+-#define P_VIEW     12
+-#define P_PROJ     24
+-#define P_BONE     40
+-#define P_VP       136
+-#define P_OFF      142
+-#define P_TEX      144
+-#define P_FOG      150
+-#define P_FOGMODE  153
+-#define P_WEIGHTS  154
+-#define P_LIGHTING 155
+-#define P_MATUPD   156
+-#define P_LITALPHA 157
+-#define P_AMBALPHA 158
+-#define P_MATAMB   159
+-#define P_MATDIF   162
+-#define P_EMISSIVE 165
+-#define P_AMB      168
+-#define P_MATSPE   171
+-#define P_SPECCOEF 174
+-#define P_LIGHT    175
+-#define L_WORDS    18     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3] */
+-
 -layout(location = 0) noperspective out vec2  v_uv;
 -layout(location = 1) noperspective out float v_rw;
-+layout(location = 0) out vec2  v_uv;      /* u, v with perspective; rw = 1 (the GPU divides) */
-+layout(location = 1) out float v_rw;
- layout(location = 2) noperspective out float v_fog;
- layout(location = 3) noperspective out vec4  v_color;
- layout(location = 4) flat out vec4 v_uvbox;
-+layout(location = 5) flat out vec4 v_color_flat;
- 
+-layout(location = 2) noperspective out float v_fog;
+-layout(location = 3) noperspective out vec4  v_color;
+-layout(location = 4) flat out vec4 v_uvbox;
+-
 -precise gl_Position;
- 
+-
 -uint s_base;
 -float pf(int i) { return uintBitsToFloat(tnl.words[s_base + uint(i)]); }
 -uint  pu(int i) { return tnl.words[s_base + uint(i)]; }
-+float pf(int i) { return uintBitsToFloat(tnl.words[i >> 2][i & 3]); }
-+uint  pu(int i) { return tnl.words[i >> 2][i & 3]; }
-+
-+/* ge_shared.h ge_tnl_vcfg over the record's words: a field the configuration does not read zeroed, as there */
-+void vcfg_record() {
-+    const uint w = min(pu(P_WEIGHTS), 8u), lit = pu(P_LIGHTING) != 0u ? 1u : 0u;
-+    const uint texmap = pu(P_TEXMAP), tmm = texmap & 3u, tsrc = tmm == 1u ? (texmap >> 8) & 3u : 0u;
-+    uint v0 = pu(P_VFMT), v1 = pu(P_VFMT + 1) & 0xFFFFFFu, wo = pu(P_VFMT + 2) & 255u;
-+    if (w == 0u) { v1 &= ~0xFF0000u; wo = 0u; }
-+    if (lit == 0u && tmm != 2u && !(tmm == 1u && tsrc == 2u)) { v0 |= 0xFF00u; v1 &= ~0xF0u; }
-+    uint mode = w | lit << 4 | tmm << 8 | tsrc << 10 | (pu(P_FOGMODE) & 3u) << 12;
-+    if (lit != 0u) {
-+        mode |= (pu(P_MATUPD) & 7u) << 5;
-+        for (int l = 0; l < 4; l++) {
-+            const int b = P_LIGHT + l * L_WORDS;   /* on, point, ..., comp at 14 */
-+            if (pu(b) != 0u) mode |= (1u | (pu(b + 1) != 0u ? 2u : 0u) | (pu(b + 14) & 3u) << 2) << (16u + 4u * uint(l));
-+        }
-+    }
-+    g_vf0 = v0; g_vf1 = v1 | wo << 24; g_mode = mode;
-+}
-+
-+/* the raw vertex bytes: a byte, a halfword (aligned to 2, as PSP vertex fields are), a word */
-+uint rb8(uint o)  { return (tnlraw.raw[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu; }
-+uint rb16(uint o) { return (tnlraw.raw[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu; }
-+uint rb32(uint o) { return tnlraw.raw[o >> 2]; }
-+float s8f(uint v)  { return float(int(v << 24u) >> 24); }
-+float s16f(uint v) { return float(int(v << 16u) >> 16); }
-+/* a signed triple (position, normal): float, s16 / 32768, s8 / 128 (ge.c read_pos_one, read_nrm_one) */
-+vec3 dec3s(uint o, uint f) {
-+    if (f == 3u) return vec3(uintBitsToFloat(rb32(o)), uintBitsToFloat(rb32(o + 4u)), uintBitsToFloat(rb32(o + 8u)));
-+    if (f == 2u) return vec3(s16f(rb16(o)), s16f(rb16(o + 2u)), s16f(rb16(o + 4u))) * (1.0 / 32768.0);
-+    return vec3(s8f(rb8(o)), s8f(rb8(o + 1u)), s8f(rb8(o + 2u))) * (1.0 / 128.0);
-+}
-+/* weight i of a vertex's wn, read in format wf at o; 0 past wn */
-+float rweight(uint o, uint wf, uint i, uint wn) {
-+    if (i >= wn) return 0.0;
-+    if (wf == 3u) return uintBitsToFloat(rb32(o + 4u * i));
-+    if (wf == 2u) return float(rb16(o + 2u * i)) * (1.0 / 32768.0);
-+    return float(rb8(o + i)) * (1.0 / 128.0);
-+}
-+/* the corner's vertex, by the record's format (ge.c's readers; unpack_color's expansions) */
-+void decode_vertex() {
-+    uint v0 = VF0, v1 = VF1 & 0xFFFFFFu, v2 = VF1 >> 24;
-+    uint o = in_off;
-+    uint po = v0 & 255u, no = (v0 >> 8) & 255u, to = (v0 >> 16) & 255u, co = v0 >> 24;
-+    uint pf_ = v1 & 15u, nf = (v1 >> 4) & 15u, tf = (v1 >> 8) & 15u, cf = (v1 >> 12) & 15u;
-+    uint wf = (v1 >> 16) & 15u, wn = (v1 >> 20) & 15u, wo = v2 & 255u;
-+    in_pos = dec3s(o + po, pf_);
-+    in_nrm = no == 255u ? vec3(0.0, 0.0, 1.0) : dec3s(o + no, nf);
-+    if (to == 255u) in_uv = vec2(0.0);
-+    else if (tf == 3u) in_uv = vec2(uintBitsToFloat(rb32(o + to)), uintBitsToFloat(rb32(o + to + 4u)));
-+    else if (tf == 2u) in_uv = vec2(float(rb16(o + to)), float(rb16(o + to + 2u))) * (1.0 / 32768.0);
-+    else in_uv = vec2(float(rb8(o + to)), float(rb8(o + to + 1u))) * (1.0 / 128.0);
-+    uint c;
-+    if (co == 255u) {
-+        c = pu(P_ABSENT);
-+        in_color = uvec4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24);
-+    } else if (cf == 7u) {
-+        c = rb32(o + co);
-+        in_color = uvec4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24);
-+    } else {
-+        c = rb16(o + co);
-+        if (cf == 4u) {
-+            uint r5 = c & 31u, g6 = (c >> 5) & 63u, b5 = (c >> 11) & 31u;
-+            in_color = uvec4((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2), 255u);
-+        } else if (cf == 5u) {
-+            uint r5 = c & 31u, g5 = (c >> 5) & 31u, b5 = (c >> 10) & 31u;
-+            in_color = uvec4((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2), (c & 0x8000u) != 0u ? 255u : 0u);
-+        } else {
-+            in_color = uvec4((c & 15u) * 17u, ((c >> 4) & 15u) * 17u, ((c >> 8) & 15u) * 17u, ((c >> 12) & 15u) * 17u);
-+        }
-+    }
-+    /* each weight at its own slot (no array indexed at run time: a GPU keeps those in memory) */
-+    in_w0 = vec4(rweight(o + wo, wf, 0u, wn), rweight(o + wo, wf, 1u, wn), rweight(o + wo, wf, 2u, wn), rweight(o + wo, wf, 3u, wn));
-+    in_w1 = vec4(rweight(o + wo, wf, 4u, wn), rweight(o + wo, wf, 5u, wn), rweight(o + wo, wf, 6u, wn), rweight(o + wo, wf, 7u, wn));
-+}
- 
- /* The significand of a nonzero float as an integer with its leading one at bit 23, and the
-  * biased exponent e for which |a| = m * 2^(e - 150); a subnormal is normalised. */
-@@ -97,62 +215,13 @@ uint sig24(uint ua, out int e) {
-  * whose quotient does not overflow: restoring division of the 24-bit significands, 24 bits
-  * plus a round bit, and a sticky bit; a quotient below the normal range is shifted into the
-  * subnormal range before it is rounded. */
+-
+-/* The significand of a nonzero float as an integer with its leading one at bit 23, and the
+- * biased exponent e for which |a| = m * 2^(e - 150); a subnormal is normalised. */
+-uint sig24(uint ua, out int e) {
+-    uint f = (ua >> 23) & 0xffu, m = ua & 0x7fffffu;
+-    if (f != 0u) { e = int(f); return m | 0x800000u; }
+-    int sh = 23 - findMSB(m);
+-    e = 1 - sh;
+-    return m << uint(sh);
+-}
+-
+-/* a / b rounded to nearest even, for a zero, normal or subnormal a and a nonzero finite b
+- * whose quotient does not overflow: restoring division of the 24-bit significands, 24 bits
+- * plus a round bit, and a sticky bit; a quotient below the normal range is shifted into the
+- * subnormal range before it is rounded. */
 -float div_rn(float a, float b) {
 -    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
 -    uint sign = (ua ^ ub) & 0x80000000u;
@@ -209,12 +130,10 @@ index 5d24f2e6..f03dc50a 100644
 -    if (q == 0x1000000u) { q >>= 1; e += 1; }
 -    return uintBitsToFloat(sign | (uint(e) << 23) | (q & 0x7fffffu));
 -}
-+/* the GPU's own division (not ge.c's correctly rounded one, a 25-step loop per call) */
-+float div_rn(float a, float b) { return a / b; }
- 
- /* sqrt(a) rounded to nearest even, for a zero, positive normal or positive subnormal a:
-  * digit-by-digit square root of the significand scaled to 50 bits, giving 24 bits plus a round
-  * bit, and a sticky bit. The root of a subnormal is normal. */
+-
+-/* sqrt(a) rounded to nearest even, for a zero, positive normal or positive subnormal a:
+- * digit-by-digit square root of the significand scaled to 50 bits, giving 24 bits plus a round
+- * bit, and a sticky bit. The root of a subnormal is normal. */
 -float sqrt_rn(float a) {
 -    uint ua = floatBitsToUint(a);
 -    if ((ua & 0x7fffffffu) == 0u) return a;
@@ -238,17 +157,134 @@ index 5d24f2e6..f03dc50a 100644
 -    if (q == 0x1000000u) { q >>= 1; er += 1; }
 -    return uintBitsToFloat((uint(er) << 23) | (q & 0x7fffffu));
 -}
-+float sqrt_rn(float a) { return sqrt(a); }   /* the GPU's own */
- 
- /* ge_powf (ge.c): the specular and powered-diffuse power, in the subset of C and GLSL the two
-  * share. The blocks between the BEGIN and END markers are the same text as in ge.c; these
-@@ -280,110 +349,12 @@ uvec2 ge_pow_mul(uvec2 a, uvec2 b) { return ge_pow_mul_limbs(a, b); }
-  * exact; a six-term series gives log2(1 + a). |y log2 x| is formed in 16.48 fixed point and
-  * split as n + g, and 2^g = 2^(j/64) 2^d with GE_POW_E[j] and a five-term series in d. A NaN
-  * x or y is returned as is, a negative x or y gives NaN, x^0 is 1 and 0^y is +0. */
-+/* the GPU's own pow, with ge_powf's edges: x^0 = 1, 0^y = 0, a negative x 0 (the lighting only raises clamped
-+ * dot products) */
- GE_POW_FN float ge_powf(float x, float y) {
+-
+-/* ge_powf (ge.c): the specular and powered-diffuse power, in the subset of C and GLSL the two
+- * share. The blocks between the BEGIN and END markers are the same text as in ge.c; these
+- * definitions give GLSL the helper names that text uses. */
+-#define GE_POW_FN
+-uvec2 ge_v2(uint h, uint l) { return uvec2(h, l); }
+-int ge_i(uint v) { return int(v); }
+-uint ge_u(int v) { return uint(v); }
+-uint ge_pow_mulhi(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }
+-const uint GE_POW_R[92] = uint[92](
+-    0xB60B60B7u, 0xB40B40B5u, 0xB21642C9u, 0xB02C0B03u, 0xAE4C415Du, 0xAC769185u,
+-    0xAAAAAAABu, 0xA8E83F58u, 0xA72F053Au, 0xA57EB503u, 0xA3D70A3Eu, 0xA237C32Cu,
+-    0xA0A0A0A1u, 0x9F1165E8u, 0x9D89D89Eu, 0x9C09C09Du, 0x9A90E7DAu, 0x991F1A52u,
+-    0x97B425EEu, 0x964FDA6Du, 0x94F20950u, 0x939A85C5u, 0x92492493u, 0x90FDBC0Au,
+-    0x8FB823EFu, 0x8E78356Eu, 0x8D3DCB09u, 0x8C08C08Du, 0x8AD8F2FCu, 0x89AE408Au,
+-    0x88888889u, 0x8767AB60u, 0x864B8A7Eu, 0x85340854u, 0x84210843u, 0x83126E98u,
+-    0x82082083u, 0x81020409u, 0x80000000u, 0x7F01FC08u, 0x7E07E07Fu, 0x7D11967Au,
+-    0x7C1F07C2u, 0x7B301ECDu, 0x7A44C6B0u, 0x795CEB25u, 0x78787879u, 0x77975B90u,
+-    0x76B981DBu, 0x75DED953u, 0x75075076u, 0x7432D63Eu, 0x73615A25u, 0x7292CC16u,
+-    0x71C71C72u, 0x70FE3C08u, 0x70381C0Fu, 0x6F74AE27u, 0x6EB3E454u, 0x6DF5B0F8u,
+-    0x6D3A06D4u, 0x6C80D902u, 0x6BCA1AF3u, 0x6B15C06Cu, 0x6A63BD82u, 0x69B4069Cu,
+-    0x6906906Au, 0x685B4FE6u, 0x67B23A55u, 0x670B453Cu, 0x66666667u, 0x65C393E1u,
+-    0x6522C3F4u, 0x6483ED28u, 0x63E7063Fu, 0x634C0635u, 0x62B2E43Eu, 0x621B97C3u,
+-    0x61861862u, 0x60F25DEBu, 0x60606061u, 0x5FD017F5u, 0x5F417D06u, 0x5EB48824u,
+-    0x5E293206u, 0x5D9F7391u, 0x5D1745D2u, 0x5C90A1FEu, 0x5C0B8171u, 0x5B87DDAEu,
+-    0x5B05B05Cu, 0x5A84F346u
+-);
+-const uint GE_POW_TH[92] = uint[92](
+-    0xBEF50AD0u, 0xC0FF6A2Du, 0xC3041402u, 0xC50327EAu, 0xC6FCC479u, 0xC8F1074Fu,
+-    0xCAE00D1Cu, 0xCCC9F1A9u, 0xCEAECFE9u, 0xD08EC1F9u, 0xD269E12Eu, 0xD440461Bu,
+-    0xD6120899u, 0xD7DF3FCFu, 0xD9A80238u, 0xDB6C65A8u, 0xDD2C7F58u, 0xDEE863E4u,
+-    0xE0A02755u, 0xE253DD2Au, 0xE4039856u, 0xE5AF6B49u, 0xE75767F4u, 0xE8FB9FCDu,
+-    0xEA9C23D4u, 0xEC390499u, 0xEDD2523Du, 0xEF681C71u, 0xF0FA728Bu, 0xF2896372u,
+-    0xF414FDB3u, 0xF59D4F7Fu, 0xF72266ACu, 0xF8A450B7u, 0xFA231ACCu, 0xFB9ED1C6u,
+-    0xFD17822Du, 0xFE8D3844u, 0x00000000u, 0x016FE50Bu, 0x02DCF2CFu, 0x04473474u,
+-    0x05AEB4DDu, 0x07137EACu, 0x08759C4Fu, 0x09D517EDu, 0x0B31FB7Cu, 0x0C8C50B6u,
+-    0x0DE42120u, 0x0F397608u, 0x108C588Bu, 0x11DCD196u, 0x132AE9E0u, 0x1476A9F8u,
+-    0x15C01A39u, 0x170742D3u, 0x184C2BCEu, 0x198EDD06u, 0x1ACF5E2Cu, 0x1C0DB6CCu,
+-    0x1D49EE4Bu, 0x1E840BE6u, 0x1FBC16B8u, 0x20F215B5u, 0x22260FB5u, 0x23580B63u,
+-    0x24880F54u, 0x25B621F8u, 0x26E2499Bu, 0x280C8C75u, 0x2934F096u, 0x2A5B7BF7u,
+-    0x2B803472u, 0x2CA31FC7u, 0x2DC4439Au, 0x2EE3A574u, 0x30014AC5u, 0x311D38E5u,
+-    0x32377511u, 0x33500471u, 0x3466EC13u, 0x357C30F1u, 0x368FD7EEu, 0x37A1E5D2u,
+-    0x38B25F5Au, 0x39C14924u, 0x3ACEA7BFu, 0x3BDA7FA6u, 0x3CE4D542u, 0x3DEDACE4u,
+-    0x3EF50ACFu, 0x3FFAF333u
+-);
+-const uint GE_POW_TL[92] = uint[92](
+-    0x9DE8DE1Du, 0x635E9463u, 0xABCB01ECu, 0x4537E136u, 0xE99B246Eu, 0x960D1402u,
+-    0xA196263Bu, 0xD48889C9u, 0xEA7B4B22u, 0xEB5D97B6u, 0x92D93835u, 0x192F2E6Du,
+-    0xF4CFBBEEu, 0x7A3CA98Bu, 0x93A382D6u, 0xB4F8820Au, 0x73E87040u, 0x0A115F73u,
+-    0xCDAD2B4Du, 0xECC6E3F3u, 0xEB0BDB3Cu, 0x7E1B3CD8u, 0x596E03A6u, 0x06868946u,
+-    0xC2EEB845u, 0xC147BD63u, 0x1B1636B0u, 0xD3ED2660u, 0x1316EFD4u, 0x372745B8u,
+-    0xF68D6608u, 0xB6A8E33Cu, 0xDD35C662u, 0x2E904B74u, 0x3AF53F6Fu, 0x2D104E32u,
+-    0xDC14D474u, 0x87AC478Bu, 0x00000000u, 0x57DB3DB3u, 0x4CCB20B9u, 0x07686F0Du,
+-    0x4CAA1A67u, 0xCE73B87Fu, 0x74FAAFC5u, 0x19FC7055u, 0x94CA08B0u, 0xF4EF1E8Du,
+-    0x2E70A041u, 0x8EC5A157u, 0x521025E0u, 0xE786683Eu, 0xF609AE42u, 0xAE7278CAu,
+-    0x9F816A0Bu, 0x6698C173u, 0x9549FFBCu, 0x5B0439A7u, 0x156D8ED5u, 0xDB63DCE9u,
+-    0x90C47C05u, 0xC9AFF242u, 0x32A88796u, 0xCC6BB175u, 0x100C9B85u, 0xD52C556Bu,
+-    0x657A2684u, 0x72D021EDu, 0xF521FCA0u, 0x71D3B410u, 0x8537BD3Fu, 0x24F647BEu,
+-    0xCB986F1Du, 0x74B81EDEu, 0x30A507A4u, 0x87A969E3u, 0x962E5854u, 0x2877524Bu,
+-    0x57594776u, 0xD749460Fu, 0xCCE6AF3Fu, 0x1C625F66u, 0x59EFF9E3u, 0xDCC0F3B1u,
+-    0x19017A80u, 0x1B3E84EBu, 0x50D4C53Fu, 0xBC885692u, 0x29654D24u, 0x674013D7u,
+-    0x9A397AEDu, 0x9C7010FCu
+-);
+-const uint GE_POW_EH[64] = uint[64](
+-    0x80000000u, 0x8164D1F3u, 0x82CD8698u, 0x843A28C3u, 0x85AAC367u, 0x871F6196u,
+-    0x88980E80u, 0x8A14D575u, 0x8B95C1E3u, 0x8D1ADF5Bu, 0x8EA4398Bu, 0x9031DC43u,
+-    0x91C3D373u, 0x935A2B2Fu, 0x94F4EFA8u, 0x96942D37u, 0x9837F051u, 0x99E04593u,
+-    0x9B8D39B9u, 0x9D3ED9A7u, 0x9EF53260u, 0xA0B0510Fu, 0xA2704303u, 0xA43515AEu,
+-    0xA5FED6A9u, 0xA7CD93B4u, 0xA9A15AB4u, 0xAB7A39B5u, 0xAD583EEAu, 0xAF3B78ADu,
+-    0xB123F581u, 0xB311C412u, 0xB504F333u, 0xB6FD91E3u, 0xB8FBAF47u, 0xBAFF5AB2u,
+-    0xBD08A39Fu, 0xBF1799B6u, 0xC12C4CCAu, 0xC346CCDAu, 0xC5672A11u, 0xC78D74C8u,
+-    0xC9B9BD86u, 0xCBEC14FEu, 0xCE248C15u, 0xD06333DAu, 0xD2A81D91u, 0xD4F35AABu,
+-    0xD744FCCAu, 0xD99D15C2u, 0xDBFBB797u, 0xDE60F482u, 0xE0CCDEECu, 0xE33F8972u,
+-    0xE5B906E7u, 0xE8396A50u, 0xEAC0C6E7u, 0xED4F301Eu, 0xEFE4B99Bu, 0xF281773Cu,
+-    0xF5257D15u, 0xF7D0DF73u, 0xFA83B2DBu, 0xFD3E0C0Cu
+-);
+-const uint GE_POW_EL[64] = uint[64](
+-    0x00000000u, 0xBC030773u, 0xAC2BA1D7u, 0xACDE4046u, 0xCC487B15u, 0x9E8D1010u,
+-    0x92DA8527u, 0x496EFD9Au, 0xEA8BD6E7u, 0x7E5BA9E6u, 0x45CD53C0u, 0x1466B1DCu,
+-    0xAB11C336u, 0x13E6E92Cu, 0xFEF70961u, 0x20185A00u, 0x8DB8A96Fu, 0x20B7FA65u,
+-    0xD54E5539u, 0x2CFFB751u, 0x91A111AEu, 0xB9714FC2u, 0x0C496819u, 0x09E6809Eu,
+-    0xB15138EAu, 0xE965356Au, 0xEA7C0EF8u, 0xA93ED337u, 0x42A14AC6u, 0x690A4375u,
+-    0xD2AC2590u, 0xA9112489u, 0xF9DE6484u, 0x28D17791u, 0x62FB9EE9u, 0x133E45FBu,
+-    0x580C36BFu, 0x7A731083u, 0x66709456u, 0x24976407u, 0x5506DADDu, 0xABB9B15Du,
+-    0x6E2F27A3u, 0xF2727C5Du, 0x1F8480E4u, 0xEF2B2595u, 0xF12AE45Au, 0xCFEDFA1Fu,
+-    0xD69D6AF4u, 0x78AFD7B6u, 0xDAF23755u, 0x5E0E9124u, 0x2A94E111u, 0xBE8A5A51u,
+-    0x7C8348A8u, 0x3C4BDC68u, 0xDD24392Fu, 0xD9942B84u, 0xDCDAF5CBu, 0x59FFB13Au,
+-    0x2486CC2Cu, 0x0AD13BB9u, 0x722A033Au, 0xF486C175u
+-);
+-/* ---- BEGIN ge_pow helpers (shared text: identical in src/rt/ge.c and shaders/psp_tnl.vert) ---- */
+-/* x^y for the GE's specular and powered-diffuse terms, in unsigned 32-bit integer arithmetic
+- * only, so the C and GLSL copies give the same bits with no libm and no fused multiply-add.
+- * The result is the correctly rounded float (nearest even) for every finite x >= 0 and y > 0
+- * the lighting passes, subnormal results included; tools/test_shader_embed.py keeps the copies
+- * identical and the tnl-parity selftest compares their output. Fixed-point values are
+- * (high word, low word) pairs. ge_pow_mul is the high 64 bits of a 64 x 64-bit product:
+- * ge_pow_mul_limbs here, or the same product from a 128-bit multiply where C has one. */
+-GE_POW_FN uvec2 ge_pow_add(uvec2 a, uvec2 b) {
+-    uint lo = a.y + b.y;
+-    return ge_v2(a.x + b.x + (lo < a.y ? 1u : 0u), lo);
+-}
+-GE_POW_FN uvec2 ge_pow_sub(uvec2 a, uvec2 b) {
+-    return ge_v2(a.x - b.x - (a.y < b.y ? 1u : 0u), a.y - b.y);
+-}
+-GE_POW_FN uvec2 ge_pow_mul_limbs(uvec2 a, uvec2 b) {
+-    uint t = ge_pow_mulhi(a.y, b.y);
+-    uint u = t + a.y * b.x;
+-    uint k = u < t ? 1u : 0u;
+-    uint v = u + a.x * b.y;
+-    k = k + (v < u ? 1u : 0u);
+-    uint d = ge_pow_mulhi(a.y, b.x);
+-    uint e = d + ge_pow_mulhi(a.x, b.y);
+-    uint j = e < d ? 1u : 0u;
+-    uint f = e + a.x * b.x;
+-    j = j + (f < e ? 1u : 0u);
+-    uint g = f + k;
+-    j = j + (g < f ? 1u : 0u);
+-    return ge_v2(ge_pow_mulhi(a.x, b.x) + j, g);
+-}
+-/* ---- END ge_pow helpers ---- */
+-uvec2 ge_pow_mul(uvec2 a, uvec2 b) { return ge_pow_mul_limbs(a, b); }
+-/* ---- BEGIN ge_powf (shared text) ---- */
+-/* log2 x = xe + log2 m, m in [sqrt(1/2), sqrt(2)): GE_POW_R[i] is 1/m rounded up for the 92
+- * intervals of m (i = mq >> 24), GE_POW_TH:TL[i] = -log2 R, and a = m R - 1 in [0, 1/90) is
+- * exact; a six-term series gives log2(1 + a). |y log2 x| is formed in 16.48 fixed point and
+- * split as n + g, and 2^g = 2^(j/64) 2^d with GE_POW_E[j] and a five-term series in d. A NaN
+- * x or y is returned as is, a negative x or y gives NaN, x^0 is 1 and 0^y is +0. */
+-GE_POW_FN float ge_powf(float x, float y) {
 -    uint xb = floatBitsToUint(x);
 -    uint yb = floatBitsToUint(y);
 -    if ((xb & 0x7FFFFFFFu) > 0x7F800000u) return x;
@@ -352,141 +388,105 @@ index 5d24f2e6..f03dc50a 100644
 -    uint hb = 1u << (sh - 1);
 -    if (srem > hb || (srem == hb && (r.y != 0u || (sm & 1u) != 0u))) sm = sm + 1u;
 -    return uintBitsToFloat(sm);
-+    if (y == 0.0) return 1.0;
-+    if (!(x > 0.0)) return 0.0;
-+    return pow(x, y);
- }
- /* ---- END ge_powf ---- */
- 
-@@ -392,55 +363,128 @@ int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
- 
- /* ge.c mat43_mul: o = m[0..2] x + m[3..5] y + m[6..8] z + m[9..11], left to right. */
- vec3 mat43(int at, vec3 p) {
+-}
+-/* ---- END ge_powf ---- */
+-
+-float clampf01(float v) { return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v; }
+-int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+-
+-/* ge.c mat43_mul: o = m[0..2] x + m[3..5] y + m[6..8] z + m[9..11], left to right. */
+-vec3 mat43(int at, vec3 p) {
 -    precise float ox = pf(at + 0) * p.x + pf(at + 3) * p.y + pf(at + 6) * p.z + pf(at + 9);
 -    precise float oy = pf(at + 1) * p.x + pf(at + 4) * p.y + pf(at + 7) * p.z + pf(at + 10);
 -    precise float oz = pf(at + 2) * p.x + pf(at + 5) * p.y + pf(at + 8) * p.z + pf(at + 11);
-+    float ox = pf(at + 0) * p.x + pf(at + 3) * p.y + pf(at + 6) * p.z + pf(at + 9);
-+    float oy = pf(at + 1) * p.x + pf(at + 4) * p.y + pf(at + 7) * p.z + pf(at + 10);
-+    float oz = pf(at + 2) * p.x + pf(at + 5) * p.y + pf(at + 8) * p.z + pf(at + 11);
-     return vec3(ox, oy, oz);
- }
- 
- /* ge.c mat33_mul: the upper 3x3 only. */
- vec3 mat33(int at, vec3 p) {
+-    return vec3(ox, oy, oz);
+-}
+-
+-/* ge.c mat33_mul: the upper 3x3 only. */
+-vec3 mat33(int at, vec3 p) {
 -    precise float ox = pf(at + 0) * p.x + pf(at + 3) * p.y + pf(at + 6) * p.z;
 -    precise float oy = pf(at + 1) * p.x + pf(at + 4) * p.y + pf(at + 7) * p.z;
 -    precise float oz = pf(at + 2) * p.x + pf(at + 5) * p.y + pf(at + 8) * p.z;
-+    float ox = pf(at + 0) * p.x + pf(at + 3) * p.y + pf(at + 6) * p.z;
-+    float oy = pf(at + 1) * p.x + pf(at + 4) * p.y + pf(at + 7) * p.z;
-+    float oz = pf(at + 2) * p.x + pf(at + 5) * p.y + pf(at + 8) * p.z;
-     return vec3(ox, oy, oz);
- }
- 
- /* ge.c mat44_mul on (x, y, z, 1). */
- vec4 mat44(int at, vec3 p) {
+-    return vec3(ox, oy, oz);
+-}
+-
+-/* ge.c mat44_mul on (x, y, z, 1). */
+-vec4 mat44(int at, vec3 p) {
 -    precise float ox = pf(at + 0) * p.x + pf(at + 4) * p.y + pf(at + 8)  * p.z + pf(at + 12);
 -    precise float oy = pf(at + 1) * p.x + pf(at + 5) * p.y + pf(at + 9)  * p.z + pf(at + 13);
 -    precise float oz = pf(at + 2) * p.x + pf(at + 6) * p.y + pf(at + 10) * p.z + pf(at + 14);
 -    precise float ow = pf(at + 3) * p.x + pf(at + 7) * p.y + pf(at + 11) * p.z + pf(at + 15);
-+    float ox = pf(at + 0) * p.x + pf(at + 4) * p.y + pf(at + 8)  * p.z + pf(at + 12);
-+    float oy = pf(at + 1) * p.x + pf(at + 5) * p.y + pf(at + 9)  * p.z + pf(at + 13);
-+    float oz = pf(at + 2) * p.x + pf(at + 6) * p.y + pf(at + 10) * p.z + pf(at + 14);
-+    float ow = pf(at + 3) * p.x + pf(at + 7) * p.y + pf(at + 11) * p.z + pf(at + 15);
-     return vec4(ox, oy, oz, ow);
- }
- 
- /* ge_gpu.c snap16: floorf(v * 16 + 0.375) / 16. */
- float snap16(float v) {
+-    return vec4(ox, oy, oz, ow);
+-}
+-
+-/* ge_gpu.c snap16: floorf(v * 16 + 0.375) / 16. */
+-float snap16(float v) {
 -    precise float s = floor(v * 16.0 + 0.375) * 0.0625;
-+    float s = floor(v * 16.0 + 0.375) * 0.0625;
-     return s;
+-    return s;
++/* Transform and lighting on native data. The vertex arrives in the GPU's own layout (ge_shared.h GeNatVtx: ge.c converts each
++ * distinct vertex range once, whatever PSP format it had, and draws it from the GPU buffer from then on) and the draw's record
++ * (GeNatRecord) holds its matrices folded: one 4x4 to the screen's homogeneous pixels, the world 3x4 for normals and point lights,
++ * the view z row for fog. Skinning is a loop over the draw's weights; directional diffuse lights (the usual) are two small
++ * matrices, the general light loop only for draws with point, specular or powered lights. One shader for every vertex format and
++ * T&L state, its work chosen by the record (uniform branches and loop bounds). No PSP vertex decode, no 1/16-pixel snap, no 8-bit
++ * colour rounding: what the player sees does not depend on them. */
++
++layout(location = 0) in vec3 in_pos;
++layout(location = 1) in vec4 in_nrm;     /* a direction (signed 16-bit): every use normalizes it */
++layout(location = 2) in vec2 in_uv;
++layout(location = 3) in vec4 in_color;   /* RGBA8 */
++layout(location = 4) in vec4 in_w0;      /* weights 0-3 as 16-bit integers, 32768 = 1.0 */
++layout(location = 5) in vec4 in_w1;      /* weights 4-7 */
++
++struct Light { vec4 pos, acol, dcol, scol, att; };   /* pos.w: 1 directional, 2 point; dcol.w: the components */
++layout(std140, set = 1, binding = 0) uniform Rec {
++    vec4 screen[4];
++    vec4 world[3];
++    uvec4 cfg;       /* weights, flags, the colour a vertex without one has, lit alpha */
++    vec4 tex;        /* u scale, v scale, u offset, v offset, in texels */
++    vec4 viewz;
++    vec4 fog;        /* end, slope, the constant factor */
++    vec4 emissive, amb, mat_amb, mat_dif, mat_spe;
++    vec4 ldir[3];    /* N_DIRL: the lights' directions by axis */
++    vec4 ldif[3];    /* N_DIRL: their diffuse colours by channel */
++    vec4 texwh;
++    vec4 tgen[3];
++    vec4 env[2];
++    Light light[4];  /* N_GENL: the lights on, packed */
++    vec4 bone[24];
++} rec;
++
++/* Vert+ (psp.vert's): k_vpad rows above and below the guest's 272 in every target */
++layout(constant_id = 10) const float k_vpad = 0.0;
++layout(constant_id = 11) const float k_yscale = 1.0 / 136.0;
++/* (dev, DSP_SIMPLE_TNL=1) the position and nothing else: the T&L's own cost measured by its absence */
++layout(constant_id = 12) const bool k_simple_tnl = false;
++/* psp.frag's push constants up to texsize: cfg z and w the depth's scale and offset into the viewport's depth range (ge_gpu.c
++ * pc_depth_range: the PSP's depth range test), a float's bits; texsize the texture's size and texel offset */
++layout(push_constant) uniform PCV { ivec4 cfg; vec4 tc; vec4 te; vec4 texsize; } pcv;
++
++layout(location = 0) out vec2 v_uv;      /* the sampler's coordinate */
++layout(location = 2) noperspective out mediump float v_fog;   /* half precision: psp.frag */
++layout(location = 3) noperspective out mediump vec4 v_color;
++
++/* GeNatRecord.cfg.y (ge_shared.h GE_NAT_*) */
++const uint N_LIT = 1u, N_NOCOLOR = 2u, N_MATAMB = 4u, N_MATDIF = 8u, N_MATSPE = 16u, N_DIRL = 2048u, N_GENL = 4096u, N_NORMAL = 65536u;
++
++float powe(float x, float y) {   /* the PSP's edges: x^0 = 1, 0^y = 0 */
++    if (y == 0.0) return 1.0;
++    if (!(x > 0.0)) return 0.0;
++    return pow(x, y);
  }
  
-+/* one bone's share of a skinned vertex (decode_model_vtx), at record offset at: a weight of 0 adds nothing */
-+void skin(int at, float w, inout vec3 p, inout vec3 n) {
-+    if (w == 0.0) return;
-+    vec3 t = mat43(at, in_pos);
-+    p.x = p.x + t.x * w; p.y = p.y + t.y * w; p.z = p.z + t.z * w;
-+    vec3 tn = mat33(at, in_nrm);
-+    n.x = n.x + tn.x * w; n.y = n.y + tn.y * w; n.z = n.z + tn.z * w;
-+}
-+
-+/* one light (light_vertex's loop body) at record offset l, a constant in each call */
-+void light(int l, uint lc, vec3 wp, float wnx, float wny, float wnz, float mar, float mag, float mab, float mdr, float mdg,
-+           float mdb, float msr, float msg, float msb, float spec, inout float lr, inout float lg, inout float lb) {
-+    if ((lc & 1u) == 0u) return;   /* lc: the light's 4 configuration bits (on, point, components), a constant */
-+    float lx = pf(l + 2), ly = pf(l + 3), lz = pf(l + 4);
-+    float att = 1.0;
-+    if ((lc & 2u) != 0u) {   /* point or spot: from the vertex, attenuated */
-+        lx = lx - wp.x; ly = ly - wp.y; lz = lz - wp.z;
-+        float d2 = lx * lx + ly * ly + lz * lz;
-+        float d = sqrt_rn(d2);
-+        float den = pf(l + 11) + pf(l + 12) * d + pf(l + 13) * d2;
-+        att = den > 0.0 ? clampf01(div_rn(1.0, den)) : 1.0;
-+        if (d > 0.0) { lx = div_rn(lx, d); ly = div_rn(ly, d); lz = div_rn(lz, d); }
-+    }
-+    uint comp = lc >> 2;
-+    float ndl = wnx * lx + wny * ly + wnz * lz;
-+    if (ndl < 0.0) ndl = 0.0;
-+    if (comp == 2u && spec > 0.0) ndl = ge_powf(ndl, spec);   /* powered diffuse */
-+    float addr = att * (pf(l + 5) * mar + pf(l + 8) * mdr * ndl);
-+    float addg = att * (pf(l + 6) * mag + pf(l + 9) * mdg * ndl);
-+    float addb = att * (pf(l + 7) * mab + pf(l + 10) * mdb * ndl);
-+    lr = lr + addr; lg = lg + addg; lb = lb + addb;
-+    if ((comp & 1u) != 0u && ndl > 0.0) {   /* specular, Blinn half-vector with eye (0,0,1) */
-+        float hx = lx, hy = ly, hz = lz + 1.0;
-+        float hd2 = hx * hx + hy * hy + hz * hz;
-+        float hd = sqrt_rn(hd2);
-+        if (hd > 0.0) {
-+            float nh = wnx * hx + wny * hy + wnz * hz;
-+            float ndh = div_rn(nh, hd);
-+            if (ndh > 0.0) {
-+                float sp = spec > 0.0 ? ge_powf(ndh, spec) : ndh;
-+                float spr = att * pf(l + 15) * msr * sp;
-+                float spg = att * pf(l + 16) * msg * sp;
-+                float spb = att * pf(l + 17) * msb * sp;
-+                lr = lr + spr; lg = lg + spg; lb = lb + spb;
-+            }
-+        }
-+    }
-+}
-+
-+/* The PSP's depth-range test (minz, maxz) under F_PERSP, which psp.frag ran per pixel as round(z * 65535) in [minz, maxz]:
-+ * the planes z = minz - 0.5 and z = maxz + 0.5 in the depth's own units, clip-space linear (z - lo w and hi w - z), keep the
-+ * same pixels and change no depth written. */
-+void depth_range(vec4 p) {
-+    float lo = -1.0, hi = 65536.0;
-+    if ((pcv.cfg.x & (16 << 8)) != 0) { lo = float(pcv.cfg.z) - 0.5; hi = float(pcv.cfg.w) + 0.5; }
-+    gl_ClipDistance[0] = p.z - lo * (1.0 / 65535.0) * p.w;
-+    gl_ClipDistance[1] = hi * (1.0 / 65535.0) * p.w - p.z;
-+}
-+
  void main() {
 -    s_base = (in_param + uint(gl_InstanceIndex)) * uint(P_WORDS);
-+    bool k_uvnorm = k_fflags >= 0 && (k_fflags & 1) != 0 && (k_fflags & (32 | 16384 | (7 << 17))) == 0;
-+    if (k_simple_tnl) {
-+        vec3 sp = dec3s(in_off + (k_vf0 & 255u), k_vf1 & 15u);
-+        vec4 c = mat44(P_PROJ, mat43(P_VIEW, mat43(P_WORLD, sp)));
-+        float W = c.w;
-+        gl_Position = vec4((c.x * pf(P_VP + 0) + (pf(P_VP + 3) - pf(P_OFF + 0)) * W) * (1.0 / 256.0) - W,
-+                           (c.y * pf(P_VP + 1) + (pf(P_VP + 4) - pf(P_OFF + 1) + k_vpad) * W) * k_yscale - W,
-+                           (c.z * pf(P_VP + 2) + pf(P_VP + 5) * W) * (1.0 / 65535.0), W);
-+        v_uv = vec2(0.0); v_fog = 1.0; v_color = vec4(1.0); v_color_flat = v_color;
-+        gl_ClipDistance[0] = 1.0; gl_ClipDistance[1] = 1.0;
-+        return;
-+    }
-+    if (k_gen) vcfg_record();
-+    decode_vertex();
-     const float k_inv255 = uintBitsToFloat(0x3b808081u);   /* 1.0f / 255.0f */
- 
-     /* decode_model_vtx: every weight that is not 0, bone by bone. */
+-    const float k_inv255 = uintBitsToFloat(0x3b808081u);   /* 1.0f / 255.0f */
+-
+-    /* decode_model_vtx: every weight that is not 0, bone by bone. */
 -    precise vec3 pos = in_pos;
 -    precise vec3 nrm = in_nrm;
 -    int nw = int(pu(P_WEIGHTS));
-+    vec3 pos = in_pos;
-+    vec3 nrm = in_nrm;
-+    int nw = int(MODE & 15u);
-     if (nw > 0) {
+-    if (nw > 0) {
 -        float w[8] = float[8](in_w0.x, in_w0.y, in_w0.z, in_w0.w, in_w1.x, in_w1.y, in_w1.z, in_w1.w);
 -        precise float px = 0.0, py = 0.0, pz = 0.0, nx = 0.0, ny = 0.0, nz = 0.0;
 -        for (int i = 0; i < nw; i++) {
@@ -495,88 +495,81 @@ index 5d24f2e6..f03dc50a 100644
 -            px = px + t.x * w[i]; py = py + t.y * w[i]; pz = pz + t.z * w[i];
 -            vec3 tn = mat33(P_BONE + 12 * i, in_nrm);
 -            nx = nx + tn.x * w[i]; ny = ny + tn.y * w[i]; nz = nz + tn.z * w[i];
--        }
++    const uint cfgy = rec.cfg.y;
++    vec3 pos = in_pos, nrm = in_nrm.xyz;
++    const uint nw = rec.cfg.x;
++    if (!k_simple_tnl && nw != 0u) {
++        /* the weights shift down one each bone: the loop reads only .x */
++        vec4 wa = in_w0 * (65535.0 / 32768.0), wb = in_w1 * (65535.0 / 32768.0);
++        const vec4 p = vec4(pos, 1.0);
++        vec3 sp = vec3(0.0), sn = vec3(0.0);
++        for (uint b = 0u; b < nw; b++) {
++            const float w = wa.x;
++            wa = vec4(wa.yzw, wb.x);
++            wb = vec4(wb.yzw, 0.0);
++            const vec4 r0 = rec.bone[3u * b], r1 = rec.bone[3u * b + 1u], r2 = rec.bone[3u * b + 2u];
++            sp += w * vec3(dot(r0, p), dot(r1, p), dot(r2, p));
++            sn += w * vec3(dot(r0.xyz, nrm), dot(r1.xyz, nrm), dot(r2.xyz, nrm));
+         }
 -        pos = vec3(px, py, pz);
 -        nrm = vec3(nx, ny, nz);
-+        /* bone by bone, each call at a constant record offset (the record then reads as constants, not memory) */
-+        vec3 sp = vec3(0.0), sn = vec3(0.0);
-+        skin(P_BONE + 0, in_w0.x, sp, sn);
-+        if (nw > 1) skin(P_BONE + 12, in_w0.y, sp, sn);
-+        if (nw > 2) skin(P_BONE + 24, in_w0.z, sp, sn);
-+        if (nw > 3) skin(P_BONE + 36, in_w0.w, sp, sn);
-+        if (nw > 4) skin(P_BONE + 48, in_w1.x, sp, sn);
-+        if (nw > 5) skin(P_BONE + 60, in_w1.y, sp, sn);
-+        if (nw > 6) skin(P_BONE + 72, in_w1.z, sp, sn);
-+        if (nw > 7) skin(P_BONE + 84, in_w1.w, sp, sn);
-+        pos = sp;
-+        nrm = sn;
++        pos = sp; nrm = sn;
      }
- 
-     /* transform_model_vtx_clip */
-@@ -449,29 +493,51 @@ void main() {
-     vec4 clip = mat44(P_PROJ, cp);
- 
-     float fog = 1.0;
+-
+-    /* transform_model_vtx_clip */
+-    vec3 wp = mat43(P_WORLD, pos);
+-    vec3 cp = mat43(P_VIEW, wp);
+-    vec4 clip = mat44(P_PROJ, cp);
+-
+-    float fog = 1.0;
 -    uint fog_mode = pu(P_FOGMODE);
-+    uint fog_mode = (MODE >> 12) & 3u;
-     if (fog_mode == 1u) {
-         fog = pf(P_FOG + 2);
-     } else if (fog_mode == 2u) {
+-    if (fog_mode == 1u) {
+-        fog = pf(P_FOG + 2);
+-    } else if (fog_mode == 2u) {
 -        precise float f = (cp.z + pf(P_FOG + 0)) * pf(P_FOG + 1);
-+        float f = (cp.z + pf(P_FOG + 0)) * pf(P_FOG + 1);
-         fog = clampf01(f);
+-        fog = clampf01(f);
++    const vec4 p4 = vec4(pos, 1.0);
++    const vec4 P = vec4(dot(rec.screen[0], p4), dot(rec.screen[1], p4), dot(rec.screen[2], p4), dot(rec.screen[3], p4));
++    /* z into the viewport's depth range (the PSP's depth range test: the GPU's near and far clipping drops what is outside) */
++    gl_Position = vec4(P.x * (1.0 / 256.0) - P.w, (P.y + k_vpad * P.w) * k_yscale - P.w,
++                       P.z * intBitsToFloat(pcv.cfg.z) - intBitsToFloat(pcv.cfg.w) * P.w, P.w);
++    if (k_simple_tnl) { v_uv = in_uv; v_fog = 1.0; v_color = in_color; return; }
++
++    /* fog */
++    const uint fmode = (cfgy >> 9) & 3u;
++    v_fog = fmode == 1u ? rec.fog.z : fmode == 2u ? clamp((dot(rec.viewz, p4) + rec.fog.x) * rec.fog.y, 0.0, 1.0) : 1.0;
++
++    /* the normal in world space, normalized (lights, environment map) */
++    vec3 wn = vec3(0.0);
++    if ((cfgy & N_NORMAL) != 0u) {
++        wn = vec3(dot(rec.world[0].xyz, nrm), dot(rec.world[1].xyz, nrm), dot(rec.world[2].xyz, nrm));
++        const float nl = length(wn);
++        if (nl > 0.0) wn /= nl;
      }
  
 -    precise float u = (in_uv.x * pf(P_TEX + 0) + pf(P_TEX + 2)) * pf(P_TEX + 4);
 -    precise float tv = (in_uv.y * pf(P_TEX + 1) + pf(P_TEX + 3)) * pf(P_TEX + 5);
-+    float u, tv;
-+    uint tmm = (MODE >> 8) & 3u;
-+    if (tmm == 1u) {
-+        /* projection mapping: the texgen matrix on the model position, the uv, or the (normalized) normal;
-+         * no TEXSCALE/TEXOFFSET (ge.c transform_model_vtx_clip) */
-+        uint src = (MODE >> 10) & 3u;
-+        vec3 sv = src == 0u ? pos : (src == 1u ? vec3(in_uv, 0.0) : nrm);
-+        if (src == 2u) { float sl = length(sv); if (sl > 0.0) sv = sv / sl; }
-+        vec3 t = mat43(P_TGEN, sv);
-+        float q = t.z == 0.0 ? 1.0 : t.z;
-+        u = (t.x / q) * pf(P_TEX + 4);
-+        tv = (t.y / q) * pf(P_TEX + 5);
-+    } else if (tmm == 2u) {
-+        /* environment map: (1 + dot(light, world normal)) / 2 for the two lights TEXSHADELS names */
-+        vec3 en = mat33(P_WORLD, nrm);
-+        float el = length(en);
-+        if (el > 0.0) en = en / el;
-+        vec3 l0 = vec3(pf(P_ENV + 0), pf(P_ENV + 1), pf(P_ENV + 2)), l1 = vec3(pf(P_ENV + 3), pf(P_ENV + 4), pf(P_ENV + 5));
-+        u = (1.0 + dot(l0, en)) * 0.5 * pf(P_TEX + 4);
-+        tv = (1.0 + dot(l1, en)) * 0.5 * pf(P_TEX + 5);
-+    } else {
-+        u = (in_uv.x * pf(P_TEX + 0) + pf(P_TEX + 2)) * pf(P_TEX + 4);
-+        tv = (in_uv.y * pf(P_TEX + 1) + pf(P_TEX + 3)) * pf(P_TEX + 5);
-+    }
- 
-     int r = int(in_color.r), g = int(in_color.g), b = int(in_color.b), a = int(in_color.a);
+-
+-    int r = int(in_color.r), g = int(in_color.g), b = int(in_color.b), a = int(in_color.a);
 -    if (pu(P_LIGHTING) != 0u) {
-+    if ((MODE & 16u) != 0u) {
-         /* the world-space normal, normalized */
-         vec3 wn = mat33(P_WORLD, nrm);
+-        /* the world-space normal, normalized */
+-        vec3 wn = mat33(P_WORLD, nrm);
 -        precise float nl2 = wn.x * wn.x + wn.y * wn.y + wn.z * wn.z;
-+        float nl2 = wn.x * wn.x + wn.y * wn.y + wn.z * wn.z;
-         float nl = sqrt_rn(nl2);
-         float wnx = wn.x, wny = wn.y, wnz = wn.z;
-         if (nl > 0.0) { wnx = div_rn(wnx, nl); wny = div_rn(wny, nl); wnz = div_rn(wnz, nl); }
- 
-         /* light_vertex */
+-        float nl = sqrt_rn(nl2);
+-        float wnx = wn.x, wny = wn.y, wnz = wn.z;
+-        if (nl > 0.0) { wnx = div_rn(wnx, nl); wny = div_rn(wny, nl); wnz = div_rn(wnz, nl); }
+-
+-        /* light_vertex */
 -        uint mupd = pu(P_MATUPD);
 -        precise float vrf = float(r) * k_inv255, vgf = float(g) * k_inv255, vbf = float(b) * k_inv255;
-+        uint mupd = (MODE >> 5) & 7u;
-+        float vrf = float(r) * k_inv255, vgf = float(g) * k_inv255, vbf = float(b) * k_inv255;
-         int la = (mupd & 1u) != 0u ? clamp8((a * int(pu(P_AMBALPHA)) + 127) / 255) : int(pu(P_LITALPHA));
-         float mar = pf(P_MATAMB + 0), mag = pf(P_MATAMB + 1), mab = pf(P_MATAMB + 2);
-         float mdr = pf(P_MATDIF + 0), mdg = pf(P_MATDIF + 1), mdb = pf(P_MATDIF + 2);
-@@ -480,70 +546,70 @@ void main() {
-         if ((mupd & 1u) != 0u) { mar = vrf; mag = vgf; mab = vbf; }
-         if ((mupd & 2u) != 0u) { mdr = vrf; mdg = vgf; mdb = vbf; }
-         if ((mupd & 4u) != 0u) { msr = vrf; msg = vgf; msb = vbf; }
+-        int la = (mupd & 1u) != 0u ? clamp8((a * int(pu(P_AMBALPHA)) + 127) / 255) : int(pu(P_LITALPHA));
+-        float mar = pf(P_MATAMB + 0), mag = pf(P_MATAMB + 1), mab = pf(P_MATAMB + 2);
+-        float mdr = pf(P_MATDIF + 0), mdg = pf(P_MATDIF + 1), mdb = pf(P_MATDIF + 2);
+-        float msr = pf(P_MATSPE + 0), msg = pf(P_MATSPE + 1), msb = pf(P_MATSPE + 2);
+-        float spec = pf(P_SPECCOEF);
+-        if ((mupd & 1u) != 0u) { mar = vrf; mag = vgf; mab = vbf; }
+-        if ((mupd & 2u) != 0u) { mdr = vrf; mdg = vgf; mdb = vbf; }
+-        if ((mupd & 4u) != 0u) { msr = vrf; msg = vgf; msb = vbf; }
 -        precise float lr = pf(P_EMISSIVE + 0) + pf(P_AMB + 0) * mar;
 -        precise float lg = pf(P_EMISSIVE + 1) + pf(P_AMB + 1) * mag;
 -        precise float lb = pf(P_EMISSIVE + 2) + pf(P_AMB + 2) * mab;
@@ -615,21 +608,61 @@ index 5d24f2e6..f03dc50a 100644
 -                        precise float spb = att * pf(l + 17) * msb * sp;
 -                        lr = lr + spr; lg = lg + spg; lb = lb + spb;
 -                    }
--                }
--            }
--        }
++    /* the texture coordinate in texels: TEXSCALE and TEXOFFSET (mode 0), projection mapping (1), environment mapping (2) */
++    const uint tmm = (cfgy >> 5) & 3u;
++    vec2 uv = in_uv * rec.tex.xy + rec.tex.zw;
++    if (tmm == 1u) {
++        const uint src = (cfgy >> 7) & 3u;
++        vec3 sv = src == 0u ? pos : src == 1u ? vec3(in_uv, 0.0) : nrm;
++        if (src == 2u) { const float sl = length(sv); if (sl > 0.0) sv /= sl; }
++        const vec4 s4 = vec4(sv, 1.0);
++        const vec3 t = vec3(dot(rec.tgen[0], s4), dot(rec.tgen[1], s4), dot(rec.tgen[2], s4));
++        uv = t.xy / (t.z == 0.0 ? 1.0 : t.z) * rec.texwh.xy;
++    } else if (tmm == 2u) {
++        uv = (1.0 + vec2(dot(rec.env[0].xyz, wn), dot(rec.env[1].xyz, wn))) * 0.5 * rec.texwh.xy;
++    }
++    v_uv = (uv + pcv.texsize.zw) / pcv.texsize.xy;
++
++    /* the colour: the vertex's or the material's, lit */
++    vec4 c = (cfgy & N_NOCOLOR) != 0u ? unpackUnorm4x8(rec.cfg.z) : in_color;
++    if ((cfgy & N_LIT) != 0u) {
++        const vec3 ma = (cfgy & N_MATAMB) != 0u ? c.rgb : rec.mat_amb.rgb;
++        const vec3 md = (cfgy & N_MATDIF) != 0u ? c.rgb : rec.mat_dif.rgb;
++        vec3 l = rec.emissive.rgb + rec.amb.rgb * ma;
++        if ((cfgy & N_DIRL) != 0u) {   /* directional diffuse lights: N.L for all four at once */
++            const vec4 ndl = max(rec.ldir[0] * wn.x + rec.ldir[1] * wn.y + rec.ldir[2] * wn.z, 0.0);
++            l += md * vec3(dot(rec.ldif[0], ndl), dot(rec.ldif[1], ndl), dot(rec.ldif[2], ndl));
++        } else if ((cfgy & N_GENL) != 0u) {
++            const vec3 ms = (cfgy & N_MATSPE) != 0u ? c.rgb : rec.mat_spe.rgb;
++            const float spec = rec.mat_spe.w;
++            const uint nl = (cfgy >> 13) & 7u;
++            for (uint i = 0u; i < nl; i++) {
++                vec3 L = rec.light[i].pos.xyz;
++                float att = 1.0;
++                if (rec.light[i].pos.w > 1.5) {   /* point or spot: from the vertex's world position, attenuated */
++                    L -= vec3(dot(rec.world[0], p4), dot(rec.world[1], p4), dot(rec.world[2], p4));
++                    const float d = length(L);
++                    const float den = rec.light[i].att.x + rec.light[i].att.y * d + rec.light[i].att.z * d * d;
++                    att = den > 0.0 ? clamp(1.0 / den, 0.0, 1.0) : 1.0;
++                    if (d > 0.0) L /= d;
++                }
++                const uint comp = uint(rec.light[i].dcol.w);
++                float ndl = max(dot(wn, L), 0.0);
++                if (comp == 2u && spec > 0.0) ndl = powe(ndl, spec);   /* powered diffuse */
++                l += att * (rec.light[i].acol.rgb * ma + rec.light[i].dcol.rgb * md * ndl);
++                if ((comp & 1u) != 0u && ndl > 0.0) {   /* specular: the half vector with the eye at (0, 0, 1) */
++                    const vec3 H = L + vec3(0.0, 0.0, 1.0);
++                    const float hd = length(H);
++                    const float ndh = hd > 0.0 ? dot(wn, H) / hd : 0.0;
++                    if (ndh > 0.0) l += att * rec.light[i].scol.rgb * ms * (spec > 0.0 ? powe(ndh, spec) : ndh);
+                 }
+             }
+         }
 -        precise float sr = lr * 255.0 + 0.5, sg = lg * 255.0 + 0.5, sb = lb * 255.0 + 0.5;
-+        float lr = pf(P_EMISSIVE + 0) + pf(P_AMB + 0) * mar;
-+        float lg = pf(P_EMISSIVE + 1) + pf(P_AMB + 1) * mag;
-+        float lb = pf(P_EMISSIVE + 2) + pf(P_AMB + 2) * mab;
-+        light(P_LIGHT + 0 * L_WORDS, (MODE >> 16u) & 15u, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
-+        light(P_LIGHT + 1 * L_WORDS, (MODE >> 20u) & 15u, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
-+        light(P_LIGHT + 2 * L_WORDS, (MODE >> 24u) & 15u, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
-+        light(P_LIGHT + 3 * L_WORDS, (MODE >> 28u) & 15u, wp, wnx, wny, wnz, mar, mag, mab, mdr, mdg, mdb, msr, msg, msb, spec, lr, lg, lb);
-+        float sr = lr * 255.0 + 0.5, sg = lg * 255.0 + 0.5, sb = lb * 255.0 + 0.5;
-         r = clamp8(int(sr)); g = clamp8(int(sg)); b = clamp8(int(sb)); a = clamp8(la);
+-        r = clamp8(int(sr)); g = clamp8(int(sg)); b = clamp8(int(sb)); a = clamp8(la);
++        c = vec4(l, (cfgy & N_MATAMB) != 0u ? c.a * rec.amb.w : float(rec.cfg.w) * (1.0 / 255.0));
      }
- 
+-
 -    /* project_cvtx */
 -    float inv_w = div_rn(1.0, clip.w);
 -    precise float ndcx = clip.x * inv_w, ndcy = clip.y * inv_w, ndcz = clip.z * inv_w;
@@ -651,59 +684,5 @@ index 5d24f2e6..f03dc50a 100644
 -    v_color = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
 -                   div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
 -    v_uvbox = vec4(1.0, 1.0, 0.0, 0.0);   /* transform mode: no edge clamp (psp.vert) */
-+    /* True clip coordinates: the GPU clips a PRIM at the PSP's near and far planes
-+     * (Vulkan's z = 0 and z = w are the viewport's two depth ends) and divides; ge.c keeps only the PSP's triangle drops (guard
-+     * band, depth range). A vertex in front keeps the PSP's 1/16-pixel snap (applied before the divide is undone); one behind
-+     * the eye is its projective point as it is. u, v interpolate with perspective (v_rw = 1). */
-+    float W = clip.w;
-+    float vxs = pf(P_VP + 0), vys = pf(P_VP + 1), vzs = pf(P_VP + 2), vxc = pf(P_VP + 3), vyc = pf(P_VP + 4), vzc = pf(P_VP + 5);
-+    float ox = pf(P_OFF + 0), oy = pf(P_OFF + 1);
-+    vec4 cpos;
-+    if (W > 0.0) {
-+        float inv_w = div_rn(1.0, W);
-+        float sx = clip.x * inv_w * vxs + vxc - ox;
-+        float sy = clip.y * inv_w * vys + vyc - oy;
-+        float szr = clip.z * inv_w * vzs + vzc;
-+        float x = snap16(sx), y = snap16(sy);
-+        cpos = vec4((x * (1.0 / 256.0) - 1.0) * W, ((y + k_vpad) * k_yscale - 1.0) * W, szr * (1.0 / 65535.0) * W, W);
-+    } else {
-+        cpos = vec4((clip.x * vxs + (vxc - ox) * W) * (1.0 / 256.0) - W, (clip.y * vys + (vyc - oy + k_vpad) * W) * k_yscale - W,
-+                   (clip.z * vzs + vzc * W) * (1.0 / 65535.0), W);
-+    }
-+    /* The PSP's triangle drops, vertex by vertex, as PPSSPP's hardware T&L decides them:
-+     * a vertex the PSP leaves out takes a NaN position (P_NAN, read at run time) and the GPU drops every triangle it is in. ge.c's
-+     * tnl_vertex_flags, the same formulas in the same order: non-finite; past the guard band (in front of the near plane when the
-+     * depth clips); outside the depth range when it does not clip; at the eye plane (w <= 1e-3) and not behind it. A triangle
-+     * wholly behind the eye, beyond the depth range or at w < 0 (the PSP's all-vertex rules) the GPU clips away. */
-+    {
-+        precise float cx = clip.x, cy = clip.y, cz = clip.z, cw = clip.w;
-+        bool drop = isnan(cx) || isinf(cx) || isnan(cy) || isinf(cy) || isnan(cz) || isinf(cz) || isnan(cw) || isinf(cw);
-+        if (!drop) {
-+            precise float iw = div_rn(1.0, cw);
-+            precise float zw = cz * iw;
-+            bool zout = zw >= 1.000030517578125 || -zw >= 1.000030517578125;
-+            precise float sx = cx * vxs * iw + vxc;
-+            precise float sy = cy * vys * iw + vyc;
-+            precise float sz = cz * vzs * iw + vzc;
-+            const float SB = 4095.96875;   /* 4095 + 15.5 / 16 */
-+            if (isnan(sx) || isinf(sx) || isnan(sy) || isinf(sy) || isnan(sz) || isinf(sz)) drop = true;
-+            else if ((pu(P_CULL) & 1u) != 0u) {
-+                if (cz > -cw && (sx >= SB || sy >= SB || sx < 0.0 || sy < 0.0)) drop = true;
-+            } else if (sx > SB || sy >= SB || sx < 0.0 || sy < 0.0 || sz < 0.0 || sz >= 65536.0 || zout) {
-+                drop = true;
-+            }
-+            if (!(cw > 1e-3) && !(cz + cw < 0.0)) drop = true;
-+        }
-+        if (drop) cpos = vec4(pf(P_NAN));
-+    }
-+    gl_Position = cpos;
-+    depth_range(cpos);
-+    const bool shades = k_fflags < 0 || (k_fflags & 32) == 0;   /* not clear mode */
-+    if (shades && (k_fflags < 0 || (k_fflags & 1) != 0))
-+        v_uv = k_uvnorm ? (vec2(u, tv) + pcv.texsize.zw) / pcv.texsize.xy : vec2(u, tv);
-+    if (shades && (k_fflags < 0 || (k_fflags & 8) != 0)) v_fog = fog;
-+    const vec4 col = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
-+                          div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
-+    if (k_fflags < 0 || (k_fflags & 4194304) == 0) v_color = col;
-+    if (k_fflags < 0 || (k_fflags & 4194304) != 0) v_color_flat = col;
++    v_color = clamp(c, 0.0, 1.0);
  }
