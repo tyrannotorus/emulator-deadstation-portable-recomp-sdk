@@ -1,5 +1,5 @@
 diff --git a/src/rt/recomp.h b/src/rt/recomp.h
-index 5ec189af..89c8f696 100644
+index 5ec189af..c4fced01 100644
 --- a/src/rt/recomp.h
 +++ b/src/rt/recomp.h
 @@ -269,6 +269,27 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
@@ -65,7 +65,7 @@ index 5ec189af..89c8f696 100644
  #define sr_guest_span_readable_current(addr, size) \
      sr_guest_span_readable_current_at((addr), (size), __func__)
  
-@@ -942,41 +972,103 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
+@@ -942,41 +972,89 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
   * instrumentation armed is a plain host access, small enough to inline; everything else
   * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
  static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
@@ -83,7 +83,6 @@ index 5ec189af..89c8f696 100644
 -    const uint32_t o = sr_ram_offset(a);
 -    if (__builtin_expect(o < 0x04000000u, 1)) return g_mem[o];
 +#endif
-+#ifdef SR_GE_NATIVE
 +/* VRAM is memory: the plain view (0x04000000, 2 MiB, below main RAM in the arena) loaded and
 + * stored inline like RAM (not the swizzled depth views, nor the GE status word Nakagawa answers at 0x04084000). A store tells the
 + * renderer which textures and CPU-written targets to drop (sr_gpu_vram_dirty: the GE worker's queue). */
@@ -93,7 +92,6 @@ index 5ec189af..89c8f696 100644
 +    return v <= 0x00200000u - n && (v & ~3u) != 0x00084000u;
 +}
 +#define SR_VRAM_HOST(a) (SR_RAM_HOST + (int32_t)(SR_PHYS(a) - SR_RAM_BASE))
-+#endif
 +#if defined(SR_MEM_FIXED) && defined(SR_CPU_NATIVE)
 +/* Main RAM's test on the masked address itself: bits 26-28 = 2 is 0x08000000-0x0BFFFFFF,
 + * and the arena (fixed, RAM at +0x08000000) is reached at the masked address with no subtraction; a guard page past RAM's end
@@ -114,9 +112,7 @@ index 5ec189af..89c8f696 100644
 +static inline uint8_t SR_ACC(sr_r8)(uint32_t a) {
 +    const uint32_t p = SR_PHYS(a);
 +    if (__builtin_expect(SR_RAM_FAST(p), 1)) return *SR_RAM_AT(p);
-+#ifdef SR_GE_NATIVE
 +    if (sr_vram_plain(a, 1u)) return *SR_VRAM_HOST(a);
-+#endif
      return sr_r8_slow(a);
  }
 -static inline uint16_t sr_r16(uint32_t a) {
@@ -125,9 +121,7 @@ index 5ec189af..89c8f696 100644
 +static inline uint16_t SR_ACC(sr_r16)(uint32_t a) {
 +    const uint32_t p = SR_PHYS(a);
 +    if (__builtin_expect(SR_RAM_FAST(p), 1)) { uint16_t v; memcpy(&v, SR_RAM_AT(p), 2); return v; }
-+#ifdef SR_GE_NATIVE
 +    if (sr_vram_plain(a, 2u)) { uint16_t v; memcpy(&v, SR_VRAM_HOST(a), 2); return v; }
-+#endif
      return sr_r16_slow(a);
  }
 -static inline uint32_t sr_r32(uint32_t a) {
@@ -136,9 +130,7 @@ index 5ec189af..89c8f696 100644
 +static inline uint32_t SR_ACC(sr_r32)(uint32_t a) {
 +    const uint32_t p = SR_PHYS(a);
 +    if (__builtin_expect(SR_RAM_FAST(p), 1)) { uint32_t v; memcpy(&v, SR_RAM_AT(p), 4); return v; }
-+#ifdef SR_GE_NATIVE
 +    if (sr_vram_plain(a, 4u)) { uint32_t v; memcpy(&v, SR_VRAM_HOST(a), 4); return v; }
-+#endif
      return sr_r32_slow(a);
  }
 -static inline void sr_w8_pc(uint32_t a, uint8_t v, uint32_t pc) {
@@ -147,9 +139,7 @@ index 5ec189af..89c8f696 100644
 +static inline void SR_ACC(sr_w8_pc)(uint32_t a, uint8_t v, uint32_t pc) {
 +    const uint32_t p = SR_PHYS(a);
 +    if (__builtin_expect(SR_RAM_FAST(p) && sr_store_plain(), 1)) { *SR_RAM_AT(p) = v; return; }
-+#ifdef SR_GE_NATIVE
 +    if (sr_vram_plain(a, 1u) && sr_store_plain()) { *SR_VRAM_HOST(a) = v; sr_gpu_vram_dirty(SR_PHYS(a), 1u); return; }
-+#endif
      sr_w8_pc_slow(a, v, pc);
  }
 -static inline void sr_w16_pc(uint32_t a, uint16_t v, uint32_t pc) {
@@ -158,9 +148,7 @@ index 5ec189af..89c8f696 100644
 +static inline void SR_ACC(sr_w16_pc)(uint32_t a, uint16_t v, uint32_t pc) {
 +    const uint32_t p = SR_PHYS(a);
 +    if (__builtin_expect(SR_RAM_FAST(p) && sr_store_plain(), 1)) { memcpy(SR_RAM_AT(p), &v, 2); return; }
-+#ifdef SR_GE_NATIVE
 +    if (sr_vram_plain(a, 2u) && sr_store_plain()) { memcpy(SR_VRAM_HOST(a), &v, 2); sr_gpu_vram_dirty(SR_PHYS(a), 2u); return; }
-+#endif
      sr_w16_pc_slow(a, v, pc);
  }
 -static inline void sr_w32_pc(uint32_t a, uint32_t v, uint32_t pc) {
@@ -169,9 +157,7 @@ index 5ec189af..89c8f696 100644
 +static inline void SR_ACC(sr_w32_pc)(uint32_t a, uint32_t v, uint32_t pc) {
 +    const uint32_t p = SR_PHYS(a);
 +    if (__builtin_expect(SR_RAM_FAST(p) && sr_store_plain(), 1)) { memcpy(SR_RAM_AT(p), &v, 4); return; }
-+#ifdef SR_GE_NATIVE
 +    if (sr_vram_plain(a, 4u) && sr_store_plain()) { memcpy(SR_VRAM_HOST(a), &v, 4); sr_gpu_vram_dirty(SR_PHYS(a), 4u); return; }
-+#endif
      sr_w32_pc_slow(a, v, pc);
  }
 +#ifdef SR_FASTMEM
@@ -187,7 +173,7 @@ index 5ec189af..89c8f696 100644
  static inline void sr_w8 (uint32_t a, uint8_t v) { sr_w8_pc(a, v, 0); }
  static inline void sr_w16(uint32_t a, uint16_t v) { sr_w16_pc(a, v, 0); }
  static inline void sr_w32(uint32_t a, uint32_t v) { sr_w32_pc(a, v, 0); }
-@@ -1051,6 +1143,24 @@ static inline uint32_t sr_null_span_checked(uint32_t address, uint32_t size, con
+@@ -1051,6 +1129,24 @@ static inline uint32_t sr_null_span_checked(uint32_t address, uint32_t size, con
  #define MEM_W32_PC(a,v,pc) sr_w32_pc((a), (uint32_t)(v), (pc))
  #endif
  
@@ -212,7 +198,7 @@ index 5ec189af..89c8f696 100644
  /* Generated bulk code forms a host pointer only through SR_HOST(SR_DATA_SPAN(a, n)), and the
   * native memmove/memset stubs check both spans the same way, so a null base stops as it would
   * in the translated loop it replaces. */
-@@ -1097,11 +1207,39 @@ void     sr_swl(uint32_t addr, uint32_t rtv);
+@@ -1097,11 +1193,39 @@ void     sr_swl(uint32_t addr, uint32_t rtv);
  void     sr_swr(uint32_t addr, uint32_t rtv);
  void     sr_swl_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
  void     sr_swr_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
@@ -256,7 +242,7 @@ index 5ec189af..89c8f696 100644
  #endif
  void     sr_break(CpuState *s, uint32_t code, uint32_t pc);
  void     sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc);
-@@ -1125,6 +1263,55 @@ int sr_guest_format_host(CpuState *s, uint32_t fmt, uint32_t first_reg,
+@@ -1125,6 +1249,55 @@ int sr_guest_format_host(CpuState *s, uint32_t fmt, uint32_t first_reg,
   * (saturate) and write mask, then stores. The prefix value comes from s->vfpuCtrl. */
  void sr_vread(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix);
  void sr_vwrite(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefix);
@@ -312,7 +298,7 @@ index 5ec189af..89c8f696 100644
  
  /* VFPU lane arithmetic with the NaN result fixed by rule (issue #326). C leaves the NaN
   * that a NaN-producing operation returns to the host: x86-64 SSE keeps the first NaN
-@@ -1156,10 +1343,18 @@ static inline float sr_vf_nan(float a, float b) {
+@@ -1156,10 +1329,18 @@ static inline float sr_vf_nan(float a, float b) {
      memcpy(&r, &u, 4);
      return r;
  }
@@ -331,7 +317,7 @@ index 5ec189af..89c8f696 100644
  
  /* VFPU transcendentals, exact ports of PPSSPP's table-based kernels (the PSP hardware does
   * not compute these with IEEE math). The lookup tables are loaded once from assets/vfpu/
-@@ -1173,6 +1368,29 @@ float sr_vfpu_log2(float x);
+@@ -1173,6 +1354,29 @@ float sr_vfpu_log2(float x);
  float sr_vfpu_sin(float x);
  float sr_vfpu_cos(float x);
  float sr_vfpu_exp2(float x);
@@ -361,7 +347,7 @@ index 5ec189af..89c8f696 100644
  
  /* Single-instruction VFPU interpreter (src/rt/vfpu_interp.c). Returns SR_VFPU_COMPUTE for a
   * value-producing op (compare v[]/f[] to the reference trace), SR_VFPU_STATE for a prefix,
-@@ -1623,12 +1841,18 @@ void     dispatch_from_host(CpuState *s, uint32_t entry);
+@@ -1623,12 +1827,18 @@ void     dispatch_from_host(CpuState *s, uint32_t entry);
  /* AOT `jr $ra` returns are structural host returns, so a linked call needs a
   * small host-side boundary to compare the guest target latched at `jr` with the
   * caller's explicit resume PC. This state is separate from CpuState: it is not
@@ -382,7 +368,7 @@ index 5ec189af..89c8f696 100644
      uint32_t call_sp;          /* guest $sp at the call, after its delay slot: the callee's entry $sp */
      uint32_t dispatch_owned;   /* begun by dispatch_call_aot, whose caller ignores the end result */
      uint32_t unwinding;        /* abandoned by a guest return to an enclosing linked call */
-@@ -1636,23 +1860,19 @@ typedef struct SrAotReturnBoundary {
+@@ -1636,23 +1846,19 @@ typedef struct SrAotReturnBoundary {
                                  * after the abandoned bodies' host returns */
  } SrAotReturnBoundary;
  
@@ -413,7 +399,7 @@ index 5ec189af..89c8f696 100644
  } SrAotReturnBoundaryScope;
  
  #ifdef SR_VERIFY
-@@ -1674,9 +1894,65 @@ void sr_verify_report_now(void);
+@@ -1674,9 +1880,65 @@ void sr_verify_report_now(void);
  #endif
  
  extern SrAotReturnBoundary *sr_aot_return_boundary_top;
@@ -481,7 +467,7 @@ index 5ec189af..89c8f696 100644
  /* How many guest returns past their caller the runtime has unwound (#1034). */
  uint64_t sr_aot_return_unwind_count(void);
  void sr_aot_return_boundaries_reset(void);
-@@ -1703,6 +1979,11 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
+@@ -1703,6 +1965,11 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
   * when there is no such call. */
  int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc);
  
@@ -493,7 +479,7 @@ index 5ec189af..89c8f696 100644
  /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path
   * inline: one target store per return, with the linked-call comparison at the
   * boundary after the native body returns. A return address of 0 is a null code pointer
-@@ -1769,12 +2050,36 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
+@@ -1769,12 +2036,36 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
  #define SR_TAIL_DRAIN(s) do { \
      if (__builtin_expect(sr_tail_transfer.pending != 0u, 0)) sr_tail_drain(s); \
  } while (0)
@@ -532,7 +518,7 @@ index 5ec189af..89c8f696 100644
  }
  /* A recorded transfer must never survive to a yield, syscall or new dispatch. */
  static inline void sr_tail_assert_empty(const char *where) {
-@@ -2209,8 +2514,17 @@ typedef struct {
+@@ -2209,8 +2500,17 @@ typedef struct {
  } SrHostStackWindow;
  extern SrHostStackWindow sr_host_stack_window;
  void  sr_host_stack_entry_slow(uint32_t entry, uintptr_t frame);
@@ -550,7 +536,7 @@ index 5ec189af..89c8f696 100644
  /* The same check for a frame address the caller supplies: the LLVM backend (#330) passes
   * its body's own frame (llvm.frameaddress) through src/rt/llvm_abi.c. */
  #define SR_HOST_STACK_CHECK_FRAME(entry, frame) do { \
-@@ -2255,6 +2569,64 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2255,6 +2555,64 @@ uint64_t sr_profile_test_lookup_drops(void);
  #define SR_VERIFY_NOTE_YIELD() ((void)0)
  #endif
  
@@ -615,7 +601,7 @@ index 5ec189af..89c8f696 100644
  #define SR_YIELD(s, target_pc) do { \
      if (__builtin_expect(g_prof_enabled, 0)) { \
          sr_profile_block(target_pc); \
-@@ -2267,6 +2639,7 @@ uint64_t sr_profile_test_lookup_drops(void);
+@@ -2267,6 +2625,7 @@ uint64_t sr_profile_test_lookup_drops(void);
          } \
      } \
  } while (0)

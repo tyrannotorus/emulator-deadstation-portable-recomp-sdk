@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shader_manifest.json b/src/rt/gpu_sdl3vk/shader_manifest.json
-index 284ab45c..824c2720 100644
+index 284ab45c..8a090012 100644
 --- a/src/rt/gpu_sdl3vk/shader_manifest.json
 +++ b/src/rt/gpu_sdl3vk/shader_manifest.json
 @@ -1,39 +1,39 @@
@@ -32,14 +32,14 @@ index 284ab45c..824c2720 100644
      {
        "embedded": "psp_frag.inc",
 -      "embedded_sha256": "2ec844b12bca1e428173038fb742132dd7b7c13ea5afb6457ea8d9ec6a4c39a9",
-+      "embedded_sha256": "b55ad11e683314edaea5a96d10c34bf8a5f03af116a1218106723a68dad9f6bc",
++      "embedded_sha256": "6c5110c3e6dcf3f829c15182043fa72b4f0f87f3b4c39c2131cc0d269be966e2",
        "source": "shaders/psp.frag",
 -      "source_sha256": "135f7d908cca971ccf4493c3d5d22dd51492c323ac02d5a0562f71cf2894cda0",
 -      "spirv_bytes": 35408,
 -      "spirv_sha256": "4c4b160805e64c10fcd49f53a31d40523cd71606ea2ebd1070da26973c16dc6e",
-+      "source_sha256": "37396aa2a2fa1af365047051eb30375c5d8e32656c4824bdbc67c66c9cd1bba3",
-+      "spirv_bytes": 35360,
-+      "spirv_sha256": "5e1fdfcfc1e7d6bf88e6e6616e434836a608841ff14718fc872f5eb00e5fe24b",
++      "source_sha256": "34403f818d2d06d8c9e850ca1e6f11303b4a2c4c9ab8514b84d7a0991c36d955",
++      "spirv_bytes": 35280,
++      "spirv_sha256": "e4718da47779b626ca4efb59fb1e1850ad7565799f21db7dbac002b5182d8a2f",
        "stage": "frag"
      },
      {

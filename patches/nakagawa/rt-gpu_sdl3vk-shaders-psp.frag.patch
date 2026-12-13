@@ -1,8 +1,8 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..98ed3c2b 100644
+index a8181551..e251e22e 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
-@@ -3,106 +3,91 @@
+@@ -3,106 +3,92 @@
  // Copyright (C) 2025-2026 the psp-recomp authors
  // Copyright (C) 2026 the Nakagawa Recomp authors
  // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
@@ -32,8 +32,9 @@ index a8181551..98ed3c2b 100644
 + * source is folded here, the source times its factor in output 0's colour and the destination's factor in output 0's alpha
 + * (dstFactor SRC_ALPHA) or, where the draw stores alpha, in output 1's (dual source). The few states the native path does not
 + * draw (a factor that reads the destination, the doubled alphas, absdiff, a stencil test that compares, a logic op, a partial
-+ * write mask, per-fragment level of detail, the colour test, a masked alpha test) take the destination-reading pipeline (k_dst):
-+ * the PSP's rules from its state, the destination read in raster order.
++ * write mask, slope level of detail, the colour test, a masked alpha test) take the destination-reading pipeline (k_dst):
++ * the PSP's rules from its state, the destination read in raster order; without a depth write, a dropped fragment writes the
++ * destination back (no discard: the GE8300, ge_gpu.c's fixed set).
 + * Specialization constants: k_discard (a test can drop a fragment), k_tnl (psp_tnl.vert's inputs), k_dst, k_src1 (output 1
 + * blended), k_simple (dev). */
 +precision highp float;
@@ -87,8 +88,8 @@ index a8181551..98ed3c2b 100644
 - * Bits 17-19 = factor - 1 of a scaled texture copy (ge_gpu.c, tex_scale.h); 0 otherwise. */
 +/* flags (pc.cfg.x >> 8): 1 textured, 2 texture RGBA, 4 colour doubling, 8 fog, 16 the depth range (the vertex shaders), 32 clear
 + * mode, 64 nearest, 128 the folded blend's destination factor in output 1, bits 10-11 the framebuffer format, 256 the alpha test
-+ * passes outside its range (native), 4096 the PSP's blend here (k_dst), 8192 the stencil test here (k_dst), 16384 per-fragment
-+ * level of detail (k_dst), 32768 a constant stencil (bl.z) stored as the alpha, 65536 the host twin's full colour, 1048576 the
++ * passes outside its range (native), 4096 the PSP's blend here (k_dst), 8192 the stencil test here (k_dst), 16384 slope level
++ * of detail (k_dst), 32768 a constant stencil (bl.z) stored as the alpha, 65536 the host twin's full colour, 1048576 the
 + * blend folded, 2097152 the colour test (k_dst)
 + * The native path's words (ge_gpu.c pc_native): cfg.y the alpha test's top (a float's bits); texenv c0 c1 c2 c4, fogcol E and d2,
 + * dith fog colour and d0, bl s0 and s1, fixa e0 e1 d1 and the alpha test's bottom, fixb the stored alpha X Y Z W (a float's bits
@@ -132,6 +133,7 @@ index a8181551..98ed3c2b 100644
 +layout(constant_id = 5) const bool k_dst = false;
 +/* the pipeline blends with output 1 (dual source): written only there */
 +layout(constant_id = 6) const bool k_src1 = false;
++const int GEN_KEEP = 512;
  
 -/* PSP blend factor, integer space — exactly ge.c factor_component(): 0..255 except the
 - * doubled alphas, 2a up to 510 and 255 - 2a down to -255. */
@@ -152,7 +154,6 @@ index a8181551..98ed3c2b 100644
 -}
 +const int F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_CLEAR = 32, F_FOLDA = 128, F_AOUT = 256, F_SHBLEND = 4096, F_STENCIL = 8192, F_LODFRAG = 16384,
 +          F_SALPHA = 32768, F_FULLC = 65536, F_FOLD = 1048576, F_CTEST = 2097152;
-+const int GEN_KEEP = 512;
 +const int NM_MOD = 8;   /* native, cfg.x bit 3 (ge_gpu.c pc_native): modulate (or untextured) */
 +const int NM_GRAD = 16; /* cfg.x bit 4 (ge_gpu.c uv_edge_grad): a 2D primitive with an edge range, minified on the device */
  
@@ -183,7 +184,7 @@ index a8181551..98ed3c2b 100644
  int stencil_op(int op, int old, int ref, int fbfmt) {
      switch (op & 7) {
          case 0: return old;
-@@ -121,267 +106,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
+@@ -121,267 +107,209 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
          default: return old;
      }
  }
@@ -338,7 +339,7 @@ index a8181551..98ed3c2b 100644
 -            if (tscale > 1) uv /= float(tscale);
 -            uv += pc.texsize.zw;
 +    /* the destination-reading pipeline: the PSP's rules from its state */
-+    const bool keep = k_dst && (pc.dith.w & GEN_KEEP) != 0;
++    const bool keep = (pc.dith.w & GEN_KEEP) != 0;
 +    const vec4 v = v_color;
 +    vec3 rgb = v.rgb;
 +    float a = v.a;
