@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge.c b/src/rt/ge.c
-index daf2aead..8a89d161 100644
+index daf2aead..e639b37d 100644
 --- a/src/rt/ge.c
 +++ b/src/rt/ge.c
 @@ -175,7 +175,13 @@ enum {
@@ -363,7 +363,112 @@ index daf2aead..8a89d161 100644
      for(int py=0;py<pv;py++)for(int px=0;px<pu;px++){
          int base=(spline?py:py*3)*nu+(spline?px:px*3);
          for(int y=0;y<tv;y++)for(int x=0;x<tu;x++){
-@@ -5192,7 +5377,7 @@ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset
+@@ -5181,6 +5366,104 @@ static GeTnlVtx *s_tnl_refs;
+ static uint32_t *s_tnl_tri;
+ static uint32_t s_tnl_refs_cap, s_tnl_tri_cap;
+ 
++static uint64_t nat_hash(const uint8_t *p, uint32_t n);
++static int s_rg_on;   /* the renderer's T&L ring is on (split_tnl) */
++static int s_xl_full;   /* a pool ran out: every translation begins again at the next CALL */
++
++/* ---- Translated sublists ----
++ * A CALL's target whose words up to its RET are register writes (ge_exec_state_cmd's: no matrix or texgen data, CLUT load,
++ * transfer, immediate vertex or flow), VADDR, IADDR and PRIMs is translated the first time it runs: its writes before each
++ * PRIM, the PRIM, and the PRIM's triangles prepared from its index bytes (ge_tnl_try_prim). While its words hash the same, a
++ * CALL to it replays that: no word of it is fetched or interpreted, and a PRIM whose index bytes, addresses, vertex type and
++ * cull and shading state are its preparation's takes its triangles as they are. A sublist that changes is translated again;
++ * one that cannot be (the words up to the first that stops it hashed) is interpreted while they stay the same. A game's
++ * meshes, their texture setups and their PRIMs are such sublists, called every frame; its matrices are not. */
++typedef struct { uint32_t word, addr; } XlLat;
++/* a PRIM's own copy of its vertex range's cache entry (split_tnl_ring): valid while the range's bytes hash the same and the arena
++ * half that holds its vertices is the current one, unchanged */
++typedef struct {
++    const uint8_t *src; uint64_t hash; uint32_t bytes, vf0, vf1, vf2, voff, epoch; uint8_t gen, amin;
++    /* its indices kept in the arena beside its vertices (xl_keep_indices): the first's number in the index buffer (0 none), for
++     * these vertices, these triangles and the arena half's epoch */
++    uint8_t pidx_gen;
++    uint32_t pidx, pidx_voff, pidx_epoch, pidx_n, pidx_layout;
++    const uint32_t *pidx_tri;
++} NatHint;   /* a register write: the word, the list's address after it (ORIGIN's) */
++typedef struct {
++    uint32_t op, addr;            /* the PRIM word, its address */
++    uint32_t lat0, nlat;          /* the writes before it */
++    /* its triangles, prepared: */
++    uint32_t gen;                 /* s_xl_gen when prepared, 0 never */
++    uint32_t idxfmt, ibase, tstate, minv, maxv, tri0, ntri3;
++    uint64_t ihash;               /* the index bytes' hash */
++    NatHint nat;                  /* its vertex range's cache entry (GeTnlPrim.nat_hint) */
++} XlPrim;
++typedef struct {
++    uint32_t addr, nwords;        /* the CALL's target; its words through the RET (or the one that stops it) */
++    uint64_t hash;                /* of those words */
++    uint32_t prim0, nprim, tail0, ntail, ret_word;   /* the PRIMs, the writes after the last one, the RET */
++    uint32_t lat_base;                               /* its writes' first (given back when it is not translatable) */
++    uint32_t gen;                 /* s_xl_gen of its pools' entries */
++    uint8_t state;                /* 0 to translate, 1 translated, 2 not translatable, 3 rewritten (interpreted, `rest` calls) */
++    uint8_t changes;              /* times its words were found changed */
++    uint16_t rest;
++} XlList;
++enum { XL_LISTS = 16384, XL_PRIMS = 65536, XL_LATS = 262144, XL_TRIS = 1u << 21 };
++static XlList *s_xl_list;
++static XlPrim *s_xl_prim;
++static XlLat *s_xl_lat;
++static uint32_t *s_xl_tri;
++static uint32_t s_xl_nprim, s_xl_nlat, s_xl_ntri, s_xl_nlist, s_xl_gen = 1u;
++static XlPrim *s_xl_cur;          /* the PRIM ge_tnl_try_prim prepares or takes prepared (a translated sublist's) */
++static int s_xl_on = -1;          /* (dev) DSP_NO_XL=1: every word interpreted */
++static uint64_t s_xl_replays, s_xl_records, s_xl_untrans, s_xl_prep_hits, s_xl_prep_new;
++static uint64_t s_xl_hash_bytes, s_xl_applied, s_xl_rprims, s_xl_calls, s_xl_resets, s_xl_maxwords, s_xl_rests, s_xl_stopfirst;
++/* the pools full: every translation begins again */
++/* the list table half full (mostly the game's per-frame lists, at addresses that move): only the translated lists kept */
++static uint64_t s_xl_compacts;
++static void xl_compact(void) {
++    static XlList *tmp;
++    if (!tmp && !(tmp = malloc(XL_LISTS * sizeof *tmp))) {
++        fprintf(stderr, "ge: translated sublists: out of memory: stopping\n");
++        abort();
++    }
++    uint32_t n = 0;
++    for (uint32_t i = 0; i < XL_LISTS; i++)
++        if (s_xl_list[i].gen == s_xl_gen && s_xl_list[i].state == 1) tmp[n++] = s_xl_list[i];
++    for (uint32_t i = 0; i < XL_LISTS; i++) s_xl_list[i].gen = 0;
++    s_xl_nlist = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        uint32_t k = (uint32_t)(((uint64_t)tmp[i].addr * 0x9E3779B97F4A7C15ull) >> 50);
++        while (s_xl_list[k].gen == s_xl_gen) k = (k + 1u) & (XL_LISTS - 1u);
++        s_xl_list[k] = tmp[i];
++        s_xl_nlist++;
++    }
++    s_xl_compacts++;
++}
++static void xl_reset(void) {
++    s_xl_resets++;
++    s_xl_nprim = s_xl_nlat = s_xl_ntri = s_xl_nlist = 0;
++    s_xl_full = 0;
++    s_xl_gen++;   /* every list, PRIM and preparation of an older one is gone */
++}
++static int xl_init(void) {
++    if (s_xl_on >= 0) return s_xl_on;
++    s_xl_on = !getenv("DSP_NO_XL");
++    if (s_xl_on) {
++        s_xl_list = calloc(XL_LISTS, sizeof *s_xl_list);
++        s_xl_prim = calloc(XL_PRIMS, sizeof *s_xl_prim);
++        s_xl_lat = calloc(XL_LATS, sizeof *s_xl_lat);
++        s_xl_tri = malloc(XL_TRIS * sizeof *s_xl_tri);
++        if (!s_xl_list || !s_xl_prim || !s_xl_lat || !s_xl_tri) {
++            fprintf(stderr, "ge: translated sublists: out of memory: stopping\n");
++            abort();
++        }
++    } else {
++        fprintf(stderr, "ge: (dev) DSP_NO_XL: every word interpreted\n");
++    }
++    return s_xl_on;
++}
++
+ void ge_tnl_set_enabled(int on) { s_tnl_on = on; }
+ 
+ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset) {
+@@ -5192,7 +5475,7 @@ void ge_tnl_counts(unsigned long long *taken, unsigned long long *cpu, int reset
  static int tnl_enabled(void) {
      if (s_tnl_on < 0) {
          const char *on = getenv("SR_GPU_TNL");
@@ -372,7 +477,7 @@ index daf2aead..8a89d161 100644
      }
      return s_tnl_on;
  }
-@@ -5201,6 +5386,8 @@ static int tnl_enabled(void) {
+@@ -5201,6 +5484,8 @@ static int tnl_enabled(void) {
   * shader forms from these inputs can overflow or become subnormal (a GPU may flush a subnormal
   * to zero where the host keeps it). */
  static int tnl_num_ok(float f) {
@@ -381,7 +486,7 @@ index daf2aead..8a89d161 100644
      if (f == 0.0f) return 1;
      float a = fabsf(f);
      return a >= 0x1p-40f && a <= 0x1p40f;
-@@ -5214,9 +5401,9 @@ static int tnl_nums_ok(const float *f, int n) {
+@@ -5214,9 +5499,9 @@ static int tnl_nums_ok(const float *f, int n) {
  
  /* State that changes nothing per vertex: the parts of the PRIM's state the shader supports. */
  static int tnl_state_ok(int type, const VFmt *vf) {
@@ -393,7 +498,7 @@ index daf2aead..8a89d161 100644
      if (!tnl_nums_ok(ge.world, 12) || !tnl_nums_ok(ge.view, 12) || !tnl_nums_ok(ge.proj, 16))
          return 0;
      if (vf->w_n && !tnl_nums_ok(ge.bone, 12 * vf->w_n)) return 0;
-@@ -5234,8 +5421,6 @@ static int tnl_state_ok(int type, const VFmt *vf) {
+@@ -5234,8 +5519,6 @@ static int tnl_state_ok(int type, const VFmt *vf) {
          for (int i = 0; i < GE_TNL_LIGHTS; i++) {
              if (!ge.light_on[i]) continue;
              int comp = (int)(ge.light_type[i] & 3u);
@@ -402,7 +507,7 @@ index daf2aead..8a89d161 100644
              if (!tnl_nums_ok(ge.light_pos[i], 3) || !tnl_nums_ok(ge.light_att[i], 3)) return 0;
          }
      }
-@@ -5246,40 +5431,62 @@ static int tnl_state_ok(int type, const VFmt *vf) {
+@@ -5246,40 +5529,62 @@ static int tnl_state_ok(int type, const VFmt *vf) {
   * (skinned when the format has weights). Every tested quantity is affine in the position or a
   * ratio of affine ones with cw > 0, so its extremes over the box are at corners; the margins
   * are far wider than float rounding. */
@@ -492,7 +597,7 @@ index daf2aead..8a89d161 100644
      return 1;
  }
  
-@@ -5298,6 +5505,16 @@ static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
+@@ -5298,6 +5603,16 @@ static int tnl_grow(void **buf, uint32_t *cap, uint32_t need, size_t elem) {
   * transform_model_vtx_clip and light_vertex derive it. */
  static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      memset(p, 0, sizeof(*p));
@@ -509,7 +614,7 @@ index daf2aead..8a89d161 100644
      memcpy(p->world, ge.world, sizeof(p->world));
      memcpy(p->view, ge.view, sizeof(p->view));
      memcpy(p->proj, ge.proj, sizeof(p->proj));
-@@ -5305,6 +5522,8 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5305,6 +5620,8 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      for (int i = 0; i < 6; i++) p->vp[i] = decode_float24(ge.viewport_raw[i]);
      p->off[0] = (float)(ge.offsetx & 0xFFFF) / 16.0f;
      p->off[1] = (float)(ge.offsety & 0xFFFF) / 16.0f;
@@ -518,7 +623,7 @@ index daf2aead..8a89d161 100644
      p->tex[0] = ge.tex_scale_u; p->tex[1] = ge.tex_scale_v;
      p->tex[2] = ge.tex_off_u;   p->tex[3] = ge.tex_off_v;
      p->tex[4] = (float)ge.tex_w; p->tex[5] = (float)ge.tex_h;
-@@ -5357,102 +5576,426 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
+@@ -5357,102 +5674,456 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
      }
  }
  
@@ -734,12 +839,27 @@ index daf2aead..8a89d161 100644
 -            (ge.tex_enable && (!tnl_num_ok(o->u) || !tnl_num_ok(o->v)))) {
 -            s_tnl_cpu++;
 -            return 0;
--        }
--        for (int k = 0; k < 3; k++) {
--            if (pos[k] < lo[k]) lo[k] = pos[k];
--            if (pos[k] > hi[k]) hi[k] = pos[k];
-+    /* 1. the vertex range the references name, each reference relative to its first vertex */
++    /* a translated sublist's PRIM (s_xl_cur): its triangles as prepared when its index bytes, index address, count, type and the
++     * cull and shading state are the same; else made here and kept for it */
++    XlPrim *const xp = s_xl_cur;
++    const uint32_t tstate = (uint32_t)(!ge.shade_gouraud) | (ge.cull_enable ? 2u : 0u) | ((ge.cull & 1) == 0 ? 4u : 0u);
++    const uint32_t ibytes = idxfmt == 1 || idxfmt == 2 ? (uint32_t)count << (idxfmt - 1) : 0u;
++    const uint8_t *const ipx = ibytes ? ge_ram_span(ibase, ibytes) : NULL;
++    const int xl_ok = xp && s_rg_on > 0 && (idxfmt == 0 || ipx);   /* (the ring takes the triangles at once) */
++    const uint64_t ih = xl_ok && ipx ? nat_hash(ipx, ibytes) : 0u;
++    const uint32_t *tri = s_tnl_tri;
++    uint32_t n = 0;
 +    uint32_t minv = 0, maxv = (uint32_t)count - 1u;
++    if (xl_ok && xp->gen == s_xl_gen && (xp->op & 0x7FFFFu) == (((uint32_t)type << 16) | (uint32_t)count) &&
++        xp->idxfmt == (uint32_t)idxfmt && xp->ibase == ibase && xp->tstate == tstate && xp->ihash == ih) {
++        minv = xp->minv;
++        maxv = xp->maxv;
++        tri = s_xl_tri + xp->tri0;
++        n = xp->ntri3;
++        s_xl_prep_hits++;
++        goto prepared;
++    }
++    /* 1. the vertex range the references name, each reference relative to its first vertex */
 +    if (idxfmt) {
 +        const uint8_t *ip = idxfmt == 1 || idxfmt == 2 ? ge_ram_span(ibase, (uint32_t)count << (idxfmt - 1)) : NULL;
 +        minv = UINT32_MAX;
@@ -753,29 +873,46 @@ index daf2aead..8a89d161 100644
 +            if (vi < minv) minv = vi;
 +            if (vi > maxv) maxv = vi;
          }
--        for (int k = 0; k < vf->w_n; k++) {
--            if (o->w[k] < wlo[k]) wlo[k] = o->w[k];
--            if (o->w[k] > whi[k]) whi[k] = o->w[k];
+-        for (int k = 0; k < 3; k++) {
+-            if (pos[k] < lo[k]) lo[k] = pos[k];
+-            if (pos[k] > hi[k]) hi[k] = pos[k];
 +        for (int i = 0; i < count; i++) s_tnl_ref[i] -= minv;
 +    } else {
 +        for (int i = 0; i < count; i++) s_tnl_ref[i] = (uint32_t)i;
 +    }
-+    const uint32_t nv = maxv - minv + 1u, stride = (uint32_t)vf->stride;
-+    if (!tnl_grow((void **)&s_tnl_off, &s_tnl_off_cap, nv, sizeof(uint32_t)) ||
-+        !tnl_grow((void **)&s_tnl_vfl, &s_tnl_vfl_cap, nv, 1u) ||
-+        !tnl_grow((void **)&s_tnl_refs, &s_tnl_refs_cap, nv, sizeof(GeTnlVtx))) {
-+        fprintf(stderr, "ge: GPU T&L: out of memory for a PRIM of %u vertices\n", nv);
-+        return 1;
++    /* 5. the triangles, in the order draw_prim submits them; a flat PRIM's PSP colour vertex (its last) first, the winding kept
++     *    (one loop per primitive type, no drop test) */
++    {
++        const int flat = !ge.shade_gouraud;
++        const int cull_on = ge.cull_enable != 0, cull_ccw = (ge.cull & 1) == 0;
++        const uint32_t *ref = s_tnl_ref;
++        uint32_t *out = s_tnl_tri;
++#define TNL_EMIT(A, B, C, FLIP) do { uint32_t a_ = (A), b_ = (B); const uint32_t c_ = (C); \
++            if (FLIP) { const uint32_t t_ = a_; a_ = b_; b_ = t_; } \
++            if (flat) { out[n] = c_; out[n + 1] = a_; out[n + 2] = b_; } else { out[n] = a_; out[n + 1] = b_; out[n + 2] = c_; } \
++            n += 3u; } while (0)
++        if (type == 3) {
++            const int flip = cull_on && cull_ccw;
++            for (int i = 2; i < count; i += 3) TNL_EMIT(ref[i - 2], ref[i - 1], ref[i], flip);
++        } else if (type == 4) {
++            for (int i = 2; i < count; i++) TNL_EMIT(ref[i - 2], ref[i - 1], ref[i], cull_on && (cull_ccw ^ (i & 1)));
++        } else {
++            const int flip = cull_on && cull_ccw;
++            for (int i = 2; i < count; i++) TNL_EMIT(ref[0], ref[i - 1], ref[i], flip);
+         }
+-        for (int k = 0; k < vf->w_n; k++) {
+-            if (o->w[k] < wlo[k]) wlo[k] = o->w[k];
+-            if (o->w[k] > whi[k]) whi[k] = o->w[k];
++#undef TNL_EMIT
 +    }
-+    /* 2. the bytes: the guest's own (one host span, RAM or the plain VRAM view), or records decoded here (a morphing PRIM, a
-+     *    range that isn't one span) */
-+    const uint32_t va0 = vbase + minv * stride;
-+    const uint8_t *vb = NULL;
-+    if (vf->morph_n <= 1) {
-+        vb = ge_ram_span(va0, nv * stride);
-+        if (!vb) {
-+            const uint32_t vo = SR_PHYS(va0) - 0x04000000u;
-+            if (vo < 0x00200000u && vo + nv * stride <= 0x00200000u) vb = SR_HOST_LINEAR(va0);
++    if (xl_ok) {   /* kept for the sublist's next replay */
++        if (s_xl_ntri + n > XL_TRIS) s_xl_full = 1;
++        else {
++            memcpy(s_xl_tri + s_xl_ntri, s_tnl_tri, n * sizeof *s_xl_tri);
++            xp->gen = s_xl_gen; xp->idxfmt = (uint32_t)idxfmt; xp->ibase = ibase; xp->tstate = tstate; xp->ihash = ih;
++            xp->minv = minv; xp->maxv = maxv; xp->tri0 = s_xl_ntri; xp->ntri3 = n;
++            s_xl_ntri += n;
++            s_xl_prep_new++;
          }
      }
 -    if (vf->w_n) {
@@ -796,6 +933,39 @@ index daf2aead..8a89d161 100644
 -                slo[ax] += fmin(fmin(p0, p1), fmin(p2, p3));
 -                shi[ax] += fmax(fmax(p0, p1), fmax(p2, p3));
 -            }
++prepared:;
++    const uint32_t nv = maxv - minv + 1u, stride = (uint32_t)vf->stride;
++    if (!tnl_grow((void **)&s_tnl_off, &s_tnl_off_cap, nv, sizeof(uint32_t)) ||
++        !tnl_grow((void **)&s_tnl_vfl, &s_tnl_vfl_cap, nv, 1u) ||
++        !tnl_grow((void **)&s_tnl_refs, &s_tnl_refs_cap, nv, sizeof(GeTnlVtx))) {
++        fprintf(stderr, "ge: GPU T&L: out of memory for a PRIM of %u vertices\n", nv);
++        return 1;
++    }
++    /* 2. the bytes: the guest's own (one host span, RAM or the plain VRAM view), or records decoded here (a morphing PRIM, a
++     *    range that isn't one span) */
++    const uint32_t va0 = vbase + minv * stride;
++    const uint8_t *vb = NULL;
++    if (vf->morph_n <= 1) {
++        vb = ge_ram_span(va0, nv * stride);
++        if (!vb) {
++            const uint32_t vo = SR_PHYS(va0) - 0x04000000u;
++            if (vo < 0x00200000u && vo + nv * stride <= 0x00200000u) vb = SR_HOST_LINEAR(va0);
+         }
+-        memcpy(lo, slo, sizeof(lo));
+-        memcpy(hi, shi, sizeof(hi));
+     }
+-    float box[4];
+-    if (!tnl_corners_ok(lo, hi, box)) { s_tnl_cpu++; return 0; }
+-    /* The triangles, in the order draw_prim submits them. */
+-    uint32_t n = 0;
+-    for (int i = 2; i < count; i++) {
+-        int i0, i1, i2;
+-        if      (type == 3) { if (i % 3 != 2) continue; i0 = i - 2; i1 = i - 1; i2 = i; }
+-        else if (type == 4) { i0 = i - 2; i1 = i - 1; i2 = i; }
+-        else                { i0 = 0;     i1 = i - 1; i2 = i; }
+-        if (ge.cull_enable) {
+-            int flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? (i & 1) : 0);
+-            if (flip) { int t = i0; i0 = i1; i1 = t; }
 +    const int raw_mode = vb != NULL;
 +    vtx_census(0, vb, va0, nv * stride, ge.vtype);
 +    if (idxfmt == 1 || idxfmt == 2) vtx_census(1, ge_ram_span(ibase, (uint32_t)count << (idxfmt - 1)), ibase, (uint32_t)count << (idxfmt - 1), (uint32_t)type);
@@ -814,52 +984,16 @@ index daf2aead..8a89d161 100644
 +            if (vf->w_n) read_weights(a, vf, o->w);
 +            vtx_linear_end();
          }
--        memcpy(lo, slo, sizeof(lo));
--        memcpy(hi, shi, sizeof(hi));
+-        s_tnl_tri[n++] = (uint32_t)i0;
+-        s_tnl_tri[n++] = (uint32_t)i1;
+-        s_tnl_tri[n++] = (uint32_t)i2;
      }
--    float box[4];
--    if (!tnl_corners_ok(lo, hi, box)) { s_tnl_cpu++; return 0; }
--    /* The triangles, in the order draw_prim submits them. */
 +    /* 3-4. The PSP's triangle drops are psp_tnl.vert's, vertex by vertex, as PPSSPP's
 +     *      hardware T&L decides them (a vertex the PSP leaves out is NaN there and the GPU drops every triangle it is in; one wholly
 +     *      behind the eye, beyond the depth range or at w < 0 the GPU clips away): no bound of the positions and weights, no corner
 +     *      test and no flags per vertex here. The PRIM's pixels: within the scissor. */
 +    const int wn = vf->w_n;
 +    float box[4] = { (float)ge.scis_x1 - 1.0f, (float)ge.scis_y1 - 1.0f, (float)ge.scis_x2 + 2.0f, (float)ge.scis_y2 + 2.0f };
-+    /* 5. the triangles, in the order draw_prim submits them; a flat PRIM's PSP colour vertex (its last) first, the winding kept
-+     *    (one loop per primitive type, no drop test) */
-     uint32_t n = 0;
--    for (int i = 2; i < count; i++) {
--        int i0, i1, i2;
--        if      (type == 3) { if (i % 3 != 2) continue; i0 = i - 2; i1 = i - 1; i2 = i; }
--        else if (type == 4) { i0 = i - 2; i1 = i - 1; i2 = i; }
--        else                { i0 = 0;     i1 = i - 1; i2 = i; }
--        if (ge.cull_enable) {
--            int flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? (i & 1) : 0);
--            if (flip) { int t = i0; i0 = i1; i1 = t; }
-+    {
-+        const int flat = !ge.shade_gouraud;
-+        const int cull_on = ge.cull_enable != 0, cull_ccw = (ge.cull & 1) == 0;
-+        const uint32_t *ref = s_tnl_ref;
-+        uint32_t *out = s_tnl_tri;
-+#define TNL_EMIT(A, B, C, FLIP) do { uint32_t a_ = (A), b_ = (B); const uint32_t c_ = (C); \
-+            if (FLIP) { const uint32_t t_ = a_; a_ = b_; b_ = t_; } \
-+            if (flat) { out[n] = c_; out[n + 1] = a_; out[n + 2] = b_; } else { out[n] = a_; out[n + 1] = b_; out[n + 2] = c_; } \
-+            n += 3u; } while (0)
-+        if (type == 3) {
-+            const int flip = cull_on && cull_ccw;
-+            for (int i = 2; i < count; i += 3) TNL_EMIT(ref[i - 2], ref[i - 1], ref[i], flip);
-+        } else if (type == 4) {
-+            for (int i = 2; i < count; i++) TNL_EMIT(ref[i - 2], ref[i - 1], ref[i], cull_on && (cull_ccw ^ (i & 1)));
-+        } else {
-+            const int flip = cull_on && cull_ccw;
-+            for (int i = 2; i < count; i++) TNL_EMIT(ref[0], ref[i - 1], ref[i], flip);
-         }
--        s_tnl_tri[n++] = (uint32_t)i0;
--        s_tnl_tri[n++] = (uint32_t)i1;
--        s_tnl_tri[n++] = (uint32_t)i2;
-+#undef TNL_EMIT
-     }
 +    if (n == 0) return 1;   /* every triangle dropped: the PSP draws nothing either */
      /* raster_tri prepares the depth surface before every triangle it hands the backend. */
      if (ge.ztest_enable && !ge_zbuf_prepare_current()) return 1;
@@ -935,9 +1069,10 @@ index daf2aead..8a89d161 100644
 +    const uint32_t per = 21840u * 3u;
 +    for (uint32_t t0 = 0; t0 < n; t0 += per) {
 +        const uint32_t tn = n - t0 < per ? n - t0 : per;
-+        GeTnlPrim prim = { use_pp, s_tnl_refs, nv, s_tnl_tri + t0, tn / 3u,
++        GeTnlPrim prim = { use_pp, s_tnl_refs, nv, tri + t0, tn / 3u,
 +                           { box[0], box[1], box[2], box[3] }, raw, raw_bytes, NULL, use_id, vstride };
 +        prim.flat = !ge.shade_gouraud;
++        prim.nat_hint = xp ? &xp->nat : NULL;
 +        uint64_t profile_started = ge_cpu_profile_begin();
 +        const int taken = s_gpu->tnl_prim(&prim);
 +        ge_cpu_profile_end(GE_CPU_GPU_HOOK, profile_started);
@@ -1027,7 +1162,7 @@ index daf2aead..8a89d161 100644
      s_tnl_taken++;
      s_stat.gpuprim += n / 3u;
      return 1;
-@@ -6151,7 +6694,13 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6151,7 +6822,13 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
      int type = (op >> 16) & 7;
      int count = op & 0xFFFF;
      draw_prim_note_profile(type, count);
@@ -1042,7 +1177,7 @@ index daf2aead..8a89d161 100644
      primitive_profile_note_draw(type, count, &vf);
      draw_prim_count_list(type, count, &vf);
  #ifdef SR_GE_FRONTEND_PROFILE
-@@ -6201,7 +6750,12 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
+@@ -6201,7 +6878,12 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
       * those reads out of the sparse event population. */
      s_primitive_profile_counting = 0;
      primitive_profile_clear_pending();
@@ -1056,7 +1191,7 @@ index daf2aead..8a89d161 100644
  
      s_primitive_profile_counting = s_primitive_profile;
      if (type == 0) {           /* points */
-@@ -6257,6 +6811,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6257,6 +6939,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = (flags & GE_IMM_FOG) != 0u;
      ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
      ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
@@ -1064,7 +1199,7 @@ index daf2aead..8a89d161 100644
      ge_note_mip_draw();
  
      if (type == 0) {
-@@ -6280,6 +6835,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
+@@ -6280,6 +6963,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int
      ge.fog_enable = old_fog;
      ge.dither_enable = old_dither;
      ge.shade_gouraud = old_gouraud;
@@ -1072,7 +1207,7 @@ index daf2aead..8a89d161 100644
      g_frame_prims++;
      if (type == 6) g_ge_list_through_sprites++;
  }
-@@ -6450,7 +7006,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
+@@ -6450,7 +7134,9 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
      return next;
  }
  
@@ -1082,7 +1217,7 @@ index daf2aead..8a89d161 100644
      uint64_t perf_started = sr_perf_now_ns();
      if (!resume) s_ge_finish_id = 0u;   /* a new list has run no FINISH yet */
      ge_cpu_profile_configure();
-@@ -6911,6 +7469,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
+@@ -6911,6 +7597,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
               * the hardware (PPSSPP TextureCacheCommon::LoadClut). */
              uint32_t bytes = (data & 0x3F) * 32;
              if (bytes > sizeof(ge.clutram)) bytes = sizeof(ge.clutram);
@@ -1090,7 +1225,7 @@ index daf2aead..8a89d161 100644
              ge_clut_note_load(bytes);
              if (!sr_guest_span_readable(ge.clut_addr, bytes)) {
                  fprintf(stderr, "GE_LOADCLUT: invalid source span addr=0x%08" PRIx32 " bytes=%" PRIu32 "\n",
-@@ -7163,6 +7722,45 @@ static int ge_draw_observed(uint32_t op, uint32_t cmd_addr, uint32_t list_addr)
+@@ -7163,9 +7850,237 @@ static int ge_draw_observed(uint32_t op, uint32_t cmd_addr, uint32_t list_addr)
      return 0;
  }
  
@@ -1133,10 +1268,202 @@ index daf2aead..8a89d161 100644
 +        fprintf(stderr, "ge: DSP_GELISTDUMP written\n");
 +    }
 +}
++/* the guest's bytes of a sublist, in RAM or VRAM (one span), NULL if not one */
++static const uint8_t *xl_span(uint32_t a, uint32_t bytes) {
++    const uint8_t *p = ge_ram_span(a, bytes);
++    if (p) return p;
++    const uint32_t vo = SR_PHYS(a) - 0x04000000u;
++    if (vo < 0x00200000u && vo + bytes <= 0x00200000u) return SR_HOST_LINEAR(a);
++    return NULL;
++}
++/* the list a CALL's target has, claimed when new; NULL when the table is full */
++static XlList *xl_find(uint32_t a) {
++    uint32_t k = (uint32_t)(((uint64_t)a * 0x9E3779B97F4A7C15ull) >> 50);   /* (14 bits: XL_LISTS) */
++    for (uint32_t probe = 0; probe < XL_LISTS; probe++, k = (k + 1u) & (XL_LISTS - 1u)) {
++        XlList *L = &s_xl_list[k];
++        if (L->gen == s_xl_gen && L->addr == a) return L;
++        if (L->gen != s_xl_gen) {
++            memset(L, 0, sizeof *L);
++            L->addr = a;
++            L->gen = s_xl_gen;
++            s_xl_nlist++;
++            return L;
++        }
++    }
++    return NULL;
++}
++/* one register write as the loop runs it */
++static inline void xl_apply(const XlLat *l) {
++    const uint32_t cmd = l->word >> 24, data = l->word & 0xFFFFFFu;
++    if (!(cmd <= 0x0Fu && ((0xDFF7u >> cmd) & 1u)) && cmd != GE_BASE && cmd != GE_OFFSETADDR && cmd != GE_ORIGIN) {
++        s_ge_state_serial++;
++        s_ge_render_serial++;
++    }
++    s_ge_command[cmd] = data;
++    if (!ge_exec_state_cmd(cmd, data, l->addr)) ge_note_unhandled_cmd(cmd, l->word);
++}
++/* a command a translated sublist cannot hold: flow but VADDR and IADDR, matrix and texgen words (their cursors), a CLUT load
++ * and a transfer (they read memory), the immediate vertex */
++static int xl_stops(uint32_t cmd) {
++    if (cmd <= 0x0Fu) return cmd != GE_VADDR && cmd != GE_IADDR;
++    return cmd == 0x2Au || cmd == 0x2Bu || (cmd >= 0x3Au && cmd <= 0x41u) || cmd == GE_LOADCLUT || cmd == GE_TRANSFERSTART ||
++           (cmd >= 0xF0u && cmd <= 0xF9u);
++}
++static int s_xr_on, s_xr_pending, s_xr_depth;   /* translating the sublist s_xr_L as it runs, at stack depth s_xr_depth */
++static XlList *s_xr_L;
++static uint32_t s_xr_start;                     /* the writes since its last PRIM begin here */
++/* the translation given up: its records back; not translatable (state 2, the words up to `last` hashed) or to try again */
++static void xl_rec_end(uint32_t last, int untranslatable) {
++    XlList *L = s_xr_L;
++    s_xr_on = 0;
++    s_xl_cur = NULL;
++    s_xl_nprim = L->prim0;
++    s_xl_nlat = L->lat_base;
++    if (L->gen != s_xl_gen) return;
++    L->state = 0;
++    if (untranslatable) {
++        L->nwords = (last - L->addr) / 4u + 1u;
++        const uint8_t *p = xl_span(L->addr, L->nwords * 4u);
++        if (p) { L->hash = nat_hash(p, L->nwords * 4u); L->state = 2; }
++        s_xl_untrans++;
++    }
++}
++/* one word of the sublist being translated, before it runs (waddr its address, after the list's address after it) */
++static void xl_rec_word(uint32_t op, uint32_t waddr, uint32_t after) {
++    if (s_sp != s_xr_depth || s_xr_L->gen != s_xl_gen) { xl_rec_end(waddr, 0); return; }
++    XlList *L = s_xr_L;
++    const uint32_t cmd = op >> 24;
++    if (cmd == GE_NOP || cmd == 0xFFu) return;
++    if (cmd == GE_RET) {
++        L->nwords = (waddr - L->addr) / 4u + 1u;
++        const uint8_t *p = xl_span(L->addr, L->nwords * 4u);
++        if (!p) { xl_rec_end(waddr, 0); return; }
++        L->hash = nat_hash(p, L->nwords * 4u);
++        L->nprim = s_xl_nprim - L->prim0;
++        L->tail0 = s_xr_start;
++        L->ntail = s_xl_nlat - s_xr_start;
++        L->ret_word = op;
++        L->state = 1;
++        s_xr_on = 0;
++        s_xl_records++;
++        return;
++    }
++    if (cmd == GE_PRIM) {
++        if (s_xl_nprim >= XL_PRIMS) { s_xl_full = 1; xl_rec_end(waddr, 0); return; }
++        XlPrim *P = &s_xl_prim[s_xl_nprim++];
++        memset(P, 0, sizeof *P);
++        P->op = op;
++        P->addr = waddr;
++        P->lat0 = s_xr_start;
++        P->nlat = s_xl_nlat - s_xr_start;
++        s_xr_start = s_xl_nlat;
++        s_xl_cur = P;   /* ge_tnl_try_prim prepares its triangles; the PRIM case clears it */
++        return;
++    }
++    if (xl_stops(cmd)) { xl_rec_end(waddr, 1); return; }
++    if (s_xl_nlat >= XL_LATS) { s_xl_full = 1; xl_rec_end(waddr, 0); return; }
++    s_xl_lat[s_xl_nlat].word = op;
++    s_xl_lat[s_xl_nlat].addr = after;
++    s_xl_nlat++;
++}
++static void xl_keep_indices(const XlList *L);
++/* A CALL to `target`: replayed (1: the list goes on after the CALL), or 0 to run it (translating it as it runs where it is new or
++ * changed) */
++static int xl_call(uint32_t target, uint32_t list_addr, int flight, unsigned long *prims) {
++    if (!xl_init() || s_draw_observer || s_ldump_f || s_hist_on || s_xr_on) return 0;
++    if (s_ge_run_stop && atomic_load_explicit(s_ge_run_stop, memory_order_relaxed)) return 0;
++    s_xl_calls++;
++    {   /* (dev) DSP_XLSTATS=1: the translations' work every 10 s */
++        static int on = -1;
++        static uint64_t from;
++        if (on < 0) on = getenv("DSP_XLSTATS") != NULL;
++        if (on) {
++            static uint32_t tick;
++            const uint64_t now = (++tick & 255u) == 0u || !from ? SDL_GetTicksNS() : from;   /* (the clock is a trap here) */
++            if (!from) from = now;
++            if (now - from >= 10000000000ull) {
++                fprintf(stderr, "XLSTATS 10 s: %llu CALLs, %llu bytes hashed (longest list %llu words), %llu writes applied, %llu PRIMs "
++                        "replayed, %llu resets, %llu compactions, %llu calls to rewritten lists, %llu to lists that stop at once\n",
++                        (unsigned long long)s_xl_calls, (unsigned long long)s_xl_hash_bytes, (unsigned long long)s_xl_maxwords,
++                        (unsigned long long)s_xl_applied, (unsigned long long)s_xl_rprims, (unsigned long long)s_xl_resets,
++                        (unsigned long long)s_xl_compacts, (unsigned long long)s_xl_rests, (unsigned long long)s_xl_stopfirst);
++                s_xl_calls = s_xl_hash_bytes = s_xl_maxwords = s_xl_applied = s_xl_rprims = s_xl_resets = s_xl_compacts = s_xl_rests = s_xl_stopfirst = 0;
++                fprintf(stderr, "XLSTATS 10 s: %llu sublists replayed, %llu translated, %llu not translatable; PRIM triangles %llu "
++                        "as prepared, %llu prepared; %u lists, %u PRIMs, %u writes, %u indices held\n",
++                        (unsigned long long)s_xl_replays, (unsigned long long)s_xl_records, (unsigned long long)s_xl_untrans,
++                        (unsigned long long)s_xl_prep_hits, (unsigned long long)s_xl_prep_new, s_xl_nlist, s_xl_nprim, s_xl_nlat,
++                        s_xl_ntri);
++                s_xl_replays = s_xl_records = s_xl_untrans = s_xl_prep_hits = s_xl_prep_new = 0;
++                from = now;
++            }
++        }
++    }
++    if (s_xl_full || s_xl_nprim + 1024u > XL_PRIMS || s_xl_nlat + 8192u > XL_LATS) xl_reset();
++    else if (s_xl_nlist >= XL_LISTS / 2u) xl_compact();
++    {   /* a list whose first word stops a translation (a matrix upload: the game's own per-frame lists) is not looked up */
++        const uint8_t *w = xl_span(target, 4u);
++        if (!w) return 0;
++        uint32_t w0;
++        memcpy(&w0, w, 4);
++        if (xl_stops(w0 >> 24)) { s_xl_stopfirst++; return 0; }
++    }
++    XlList *L = xl_find(target);
++    if (!L) return 0;
++    if (L->state == 3) {   /* rewritten from call to call: interpreted, and looked at again after a while */
++        if (--L->rest) { s_xl_rests++; return 0; }
++        L->state = 0;
++    }
++    if (L->state != 0) {
++        const uint32_t bytes = L->nwords * 4u;
++        const uint32_t st = g_ge_stall_addr & 0x0FFFFFFFu, t = target & 0x0FFFFFFFu;
++        if (g_ge_stall_addr && st >= t && st < t + bytes) return 0;   /* the guest's fence inside it: run word by word */
++        const uint8_t *p = xl_span(target, bytes);
++        s_xl_hash_bytes += bytes;
++        if (L->nwords > s_xl_maxwords) s_xl_maxwords = L->nwords;
++        if (p && nat_hash(p, bytes) == L->hash) {
++            if (L->state == 2) return 0;   /* not translatable, the same words */
++            const uint32_t offset = ge.offset;   /* the RET's: the CALL's offset back */
++            for (uint32_t i = 0; i < L->nprim; i++) {
++                XlPrim *P = &s_xl_prim[L->prim0 + i];
++                for (uint32_t j = 0; j < P->nlat; j++) xl_apply(&s_xl_lat[P->lat0 + j]);
++                s_xl_applied += P->nlat;
++                s_xl_rprims++;
++                s_ge_command[GE_PRIM] = P->op & 0xFFFFFFu;
++                (*prims)++;
++                s_xl_cur = P;
++                ge_cmd_prim(P->op, P->addr, list_addr, flight, *prims);
++                s_xl_cur = NULL;
++            }
++            for (uint32_t j = 0; j < L->ntail; j++) xl_apply(&s_xl_lat[L->tail0 + j]);
++            xl_keep_indices(L);
++            s_ge_command[GE_RET] = L->ret_word & 0xFFFFFFu;
++            ge.offset = offset;
++            g_ge_list_commands += L->nwords;
++            if (s_cpu_profile) s_cpu_profile_stats.commands += L->nwords;
++            s_xl_replays++;
++            return 1;
++        }
++        /* changed: translated again; rewritten twice, interpreted for a while */
++        if (L->changes < 255u) L->changes++;
++        if (L->changes >= 2u) { L->state = 3; L->rest = 256u; s_xl_rests++; return 0; }
++        L->state = 0;
++    }
++    L->prim0 = s_xl_nprim;
++    L->lat_base = s_xl_nlat;
++    s_xr_start = s_xl_nlat;
++    s_xr_L = L;
++    s_xr_pending = 1;   /* on once the CALL is taken (its depth) */
++    return 0;
++}
++
  static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
      if (!s_ge_inited) ge_state_init();
      if (!resume) {
-@@ -7177,6 +7775,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
++        if (s_xr_on) xl_rec_end(0u, 0);   /* a translation the last list left unfinished */
+         s_sp = 0;
+         s_sig_sp = 0;
+         s_hw_floor = 0;
+@@ -7177,6 +8092,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
      uint32_t list_addr=addr;
      const int flight_ge_enabled = sr_flight_class_enabled(SR_FLIGHT_CLASS_GE);
      ge_list_begin(list_addr, resume);
@@ -1144,7 +1471,7 @@ index daf2aead..8a89d161 100644
      extern unsigned long g_tex_nonzero; unsigned long start_nz=g_tex_nonzero;
      unsigned long sig=0; unsigned long prims=0;
      int pending_signal=s_stalled_signal;
-@@ -7209,15 +7808,101 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+@@ -7209,15 +8125,102 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
              return addr;
          }
          uint32_t op=MEM_R32(addr);
@@ -1159,6 +1486,7 @@ index daf2aead..8a89d161 100644
          addr+=4;
          uint32_t cmd=op>>24, data=op&0xFFFFFF;
 -        s_ge_state_serial++;   /* any command may change state that light_consts() caches */
++        if (s_xr_on) xl_rec_word(op, addr - 4u, addr);
 +        /* A run of one matrix's data words (bones, world, view, projection, texgen: most
 +         * of a fight's ~33,000 commands a frame) in one loop: each word decoded and stored as its handler does (written while the
 +         * cursor is in range, the cursor always advanced), the stall address honoured word by word, the command word and the
@@ -1248,7 +1576,28 @@ index daf2aead..8a89d161 100644
          switch (cmd) {
              case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
              /* Immediate-mode vertex registers. Only VAP submits; the other nine
-@@ -7558,3 +8243,1192 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
+@@ -7232,6 +8235,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+             case GE_PRIM:
+                 prims++;
+                 ge_cmd_prim(op, addr - 4, list_addr, flight_ge_enabled, prims);   /* op word address (addr already advanced) */
++                s_xl_cur = NULL;
+                 break;
+             case GE_BEZIER: case GE_SPLINE:
+                 prims++;
+@@ -7246,8 +8250,11 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
+             case GE_BOUNDINGBOX: s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu); break;
+             case GE_CALL:
+                 if (s_sp<(int)(sizeof(s_stack_pc)/sizeof(s_stack_pc[0]))) {
++                    const uint32_t target = ge_rel_addr(data&0x00FFFFFCu);
++                    if (xl_call(target, list_addr, flight_ge_enabled, &prims)) break;   /* replayed */
+                     s_stack_pc[s_sp]=addr; s_stack_offset[s_sp]=ge.offset; s_sp++;
+-                    addr=ge_rel_addr(data&0x00FFFFFCu);
++                    addr=target;
++                    if (s_xr_pending) { s_xr_pending = 0; s_xr_on = 1; s_xr_depth = s_sp; }
+                 }
+                 break;
+             case GE_RET:
+@@ -7558,3 +8565,1317 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t
      return !ge_vram_cli_bad_read;
  }
  #endif /* SR_GE_VRAM_DECODER_CLI */
@@ -1609,6 +1958,7 @@ index daf2aead..8a89d161 100644
 +    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ n, h1 = 0xC2B2AE3D27D4EB4Full, h2 = 0x165667B19E3779F9ull, h3 = 0x27D4EB2F165667C5ull;
 +    uint32_t i = 0;
 +    for (; i + 32u <= n; i += 32u) {   /* four lanes: an in-order core multiplies them side by side */
++        __builtin_prefetch(p + i + 256u);   /* (an in-order core waits for each line it has not asked for early) */
 +        uint64_t w[4];
 +        memcpy(w, p + i, 32);
 +        h0 = (h0 ^ w[0]) * 0xff51afd7ed558ccdull; h1 = (h1 ^ w[1]) * 0xc4ceb9fe1a85ec53ull;
@@ -1616,6 +1966,7 @@ index daf2aead..8a89d161 100644
 +        h0 ^= h0 >> 29; h1 ^= h1 >> 31; h2 ^= h2 >> 29; h3 ^= h3 >> 31;
 +    }
 +    uint64_t h = h0 ^ (h1 * 3u) ^ (h2 * 5u) ^ (h3 * 7u);
++    for (; i + 8u <= n; i += 8u) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; }
 +    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
 +    return h ^ (h >> 32);
 +}
@@ -1884,15 +2235,39 @@ index daf2aead..8a89d161 100644
 +}
 +static GeNatVtx *nat_ptr(uint32_t voff) { return (GeNatVtx *)(s_rg_map + s_rg_base[2]) + voff; }
 +
++static uint32_t nat_range_find(const GeTnlParams *q, const uint8_t *vb, uint32_t nv, uint32_t stride, uint32_t bytes, uint64_t h,
++                               uint32_t *amin, int *gen, uint64_t *tpos);
 +/* a guest vertex range's native vertices: the cache's (gen set) or this draw's (in region 2: *tpos set) */
 +static uint32_t nat_range(const GeTnlParams *q, const uint8_t *vb, uint32_t nv, uint32_t stride, uint32_t *amin, int *gen,
-+                          uint64_t *tpos) {
++                          uint64_t *tpos, NatHint *nh) {
 +    const uint32_t bytes = nv * stride, vf0 = q->vfmt[0], vf1 = q->vfmt[1], vf2 = q->vfmt[2];
 +    const uint64_t h = nat_hash(vb, bytes);
 +    s_nat_hash_bytes += bytes;
++    /* a translated PRIM's copy: its vertices where they were, while the half that holds them is the current one, unchanged */
++    if (nh && nh->src == vb && nh->hash == h && nh->bytes == bytes && nh->vf0 == vf0 && nh->vf1 == vf1 && nh->vf2 == vf2 &&
++        nh->gen == (uint8_t)s_arena_cur && nh->epoch == s_arena[s_arena_cur].epoch) {
++        *gen = s_arena_cur;
++        *amin = nh->amin;
++        s_nat_hits++;
++        return nh->voff;
++    }
++    if (nh) nh->src = NULL;
++    const uint32_t voff = nat_range_find(q, vb, nv, stride, bytes, h, amin, gen, tpos);
++    if (nh && *gen >= 0) {
++        nh->src = vb; nh->hash = h; nh->bytes = bytes; nh->vf0 = vf0; nh->vf1 = vf1; nh->vf2 = vf2; nh->voff = voff;
++        nh->epoch = s_arena[*gen].epoch; nh->gen = (uint8_t)*gen; nh->amin = (uint8_t)*amin;
++    }
++    return voff;
++}
++/* the cache's table: the range's entry, its vertices converted when not there or changed */
++static uint32_t nat_range_find(const GeTnlParams *q, const uint8_t *vb, uint32_t nv, uint32_t stride, uint32_t bytes, uint64_t h,
++                               uint32_t *amin, int *gen, uint64_t *tpos) {
++    const uint32_t vf0 = q->vfmt[0], vf1 = q->vfmt[1], vf2 = q->vfmt[2];
 +    *gen = -1;
-+    const uintptr_t a = (uintptr_t)vb;
-+    const uint32_t k0 = ((uint32_t)a * 2654435761u ^ (uint32_t)(a >> 32) ^ bytes * 40503u ^ vf1 ^ vf2 * 31u) & (NAT_TABLE - 1u);
++    /* the slot from the high bits of one multiply (an address's low bits are its alignment's: taken as they are, ranges
++     * crowd into a few runs of slots, each search a walk through them) */
++    const uint64_t key = (uint64_t)(uintptr_t)vb ^ (uint64_t)bytes << 40 ^ (uint64_t)vf1 << 20 ^ (uint64_t)vf2 << 52 ^ vf0;
++    const uint32_t k0 = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 50) & (NAT_TABLE - 1u);
 +    uint32_t k = k0;
 +    NatEnt *e = NULL;
 +    for (uint32_t probe = 0; probe < NAT_TABLE; probe++, k = (k + 1u) & (NAT_TABLE - 1u)) {
@@ -1951,6 +2326,89 @@ index daf2aead..8a89d161 100644
 +    return m;
 +}
 +
++/* A replayed sublist's PRIMs' indices kept in the vertex cache's arena, side by side in draw order (so its PRIMs still merge),
++ * when their vertices are there: from its next replay on, a PRIM whose vertices and triangles are the same draws from them and
++ * writes no index. Built again when one of them changed; gone with the arena half (its vertices go with it). */
++static unsigned long s_pidx_draws, s_pidx_builds;
++/* The kept indices sit in chunks of the arena, side by side at 4-byte steps, so the sublists one frame keeps one after another
++ * continue each other (their draws merge as the ring's do). Laid out again in the next frame's order (s_pidx_layout) when draws
++ * that could merge but for where their indices are come often: sublists kept at different times. */
++#define PIDX_CHUNK (256u << 10)
++static struct { uint32_t byte0, used, cap, epoch; int gen; } s_pidx_chunk = { 0, 0, 0, 0, -1 };
++static uint32_t s_pidx_layout = 1;
++static uint64_t s_pidx_lost, s_pidx_lost_seen;   /* draws apart only for where their indices are (split_tnl_ring) */
++static unsigned long s_pidx_frames, s_pidx_layout_at, s_pidx_relayouts;
++static uint32_t s_pidx_next = UINT32_MAX, s_pidx_last_id, s_pidx_last_serial;
++/* `bytes` of index room in the arena's current half: the first index's number in the buffer, its pointer in *p; 0 none */
++static uint32_t pidx_alloc(uint32_t bytes, uint32_t **p) {
++    const int cur = s_arena_cur;
++    if (s_pidx_chunk.gen != cur || s_pidx_chunk.epoch != s_arena[cur].epoch || s_pidx_chunk.used + bytes > s_pidx_chunk.cap) {
++        const uint32_t vs = (uint32_t)sizeof(GeNatVtx), want = bytes > PIDX_CHUNK ? bytes : PIDX_CHUNK;
++        const uint32_t cb = (want + vs - 1u) / vs * vs, epoch = s_arena[cur].epoch;
++        uint32_t voff;
++        int g;
++        if (!arena_alloc(cb, &voff, &g) || g != cur || s_arena[cur].epoch != epoch) return 0;   /* the half changed: not now */
++        s_pidx_chunk.byte0 = s_rg_base[2] + voff * vs;
++        s_pidx_chunk.used = 0;
++        s_pidx_chunk.cap = cb;
++        s_pidx_chunk.gen = cur;
++        s_pidx_chunk.epoch = epoch;
++    }
++    const uint32_t at = s_pidx_chunk.byte0 + s_pidx_chunk.used;
++    s_pidx_chunk.used += bytes;
++    *p = (uint32_t *)(s_rg_map + at);
++    return at / 4u;
++}
++/* at a present: the kept indices laid out again in draw order when many draws stayed apart for where they were, at most every two
++ * seconds */
++static void pidx_frame_end(void) {
++    s_pidx_frames++;
++    const uint64_t d = s_pidx_lost - s_pidx_lost_seen;
++    s_pidx_lost_seen = s_pidx_lost;
++    if (d >= 32u && s_pidx_frames - s_pidx_layout_at >= 120u) {
++        s_pidx_layout++;
++        s_pidx_chunk.used = s_pidx_chunk.cap;   /* a new chunk: the next frame's sublists side by side */
++        s_pidx_layout_at = s_pidx_frames;
++        s_pidx_relayouts++;
++    }
++}
++static int xl_pidx_ok(const XlPrim *P) {   /* its vertices in the arena's current half, its triangles prepared, not flat */
++    const NatHint *h = &P->nat;
++    return P->gen == s_xl_gen && !(P->tstate & 1u) && P->ntri3 && P->ntri3 <= 21840u * 3u && h->src && h->gen == (uint8_t)s_arena_cur &&
++           h->epoch == s_arena[s_arena_cur].epoch;
++}
++static void xl_keep_indices(const XlList *L) {
++    if (s_rg_on <= 0) return;
++    uint32_t need = 0;
++    int stale = 0;
++    for (uint32_t i = 0; i < L->nprim; i++) {
++        const XlPrim *P = &s_xl_prim[L->prim0 + i];
++        if (!xl_pidx_ok(P)) continue;
++        need += P->ntri3;
++        const NatHint *h = &P->nat;
++        if (!h->pidx || h->pidx_voff != h->voff || h->pidx_gen != h->gen || h->pidx_epoch != h->epoch ||
++            h->pidx_tri != s_xl_tri + P->tri0 || h->pidx_n != P->ntri3 || h->pidx_layout != s_pidx_layout) stale = 1;
++    }
++    if (!stale || !need) return;
++    const int g = s_arena_cur;
++    const uint32_t epoch = s_arena[g].epoch;
++    uint32_t *ix;
++    uint32_t first = pidx_alloc(need * 4u, &ix);
++    if (!first || s_arena_cur != g || s_arena[g].epoch != epoch) return;
++    for (uint32_t i = 0; i < L->nprim; i++) {
++        XlPrim *P = &s_xl_prim[L->prim0 + i];
++        if (!xl_pidx_ok(P)) continue;
++        const uint32_t *tri = s_xl_tri + P->tri0, vo = P->nat.voff, n = P->ntri3;
++        for (uint32_t k = 0; k < n; k++) ix[k] = vo + tri[k];
++        NatHint *h = &P->nat;
++        h->pidx = first; h->pidx_voff = vo; h->pidx_gen = (uint8_t)g; h->pidx_epoch = epoch; h->pidx_tri = tri; h->pidx_n = n;
++        h->pidx_layout = s_pidx_layout;
++        ix += n;
++        first += n;
++    }
++    s_pidx_builds++;
++}
++
 +static GeNatVtx *s_nat_tmp;
 +static uint32_t s_nat_tmp_cap;
 +/* A T&L PRIM into the ring: its vertices native (the cache's, or converted for it), its record native, its indices those vertices'
@@ -1990,7 +2448,7 @@ index daf2aead..8a89d161 100644
 +        }
 +        vcount = n;
 +    } else if (!refs) {
-+        voff = nat_range(pp, p->raw, nv, stride, &vmin, &gen, &tpos);
++        voff = nat_range(pp, p->raw, nv, stride, &vmin, &gen, &tpos, p->nat_hint);
 +    } else {
 +        voff = nat_transient(nv, &tpos);
 +        vmin = nat_convert_refs(s_tnl_refs, nv, nat_ptr(voff));
@@ -2007,19 +2465,33 @@ index daf2aead..8a89d161 100644
 +        s_rg_par_id = params_id;
 +        s_rg_par_valid = 1;
 +    }
-+    /* 3. the indices: each vertex's number from region 2's start */
-+    const uint64_t ipos = rg_alloc(0, n * 4u, 4u);
-+    {
++    /* 3. the indices: each vertex's number from region 2's start; a translated PRIM's kept in the arena when they are these */
++    const NatHint *const nh = p->nat_hint;
++    uint64_t ipos;
++    uint32_t first;
++    if (nh && nh->pidx && !p->flat && gen >= 0 && nh->pidx_voff == voff && nh->pidx_gen == (uint8_t)gen &&
++        nh->pidx_epoch == s_arena[gen].epoch && nh->pidx_tri == tri && nh->pidx_n == n && nh->pidx_layout == s_pidx_layout) {
++        ipos = rg_alloc(0, 4u, 4u);   /* (nothing there is read: the ring's positions still order the draw) */
++        first = nh->pidx;
++        s_pidx_draws++;
++        /* the same record and state as the draw before, which it does not continue: a merge lost to where its indices are */
++        if (params_id && params_id == s_pidx_last_id && s_ge_render_serial == s_pidx_last_serial && first != s_pidx_next) s_pidx_lost++;
++    } else {
++        ipos = rg_alloc(0, n * 4u, 4u);
 +        uint32_t *ix = rg_ptr(0, ipos);
 +        if (p->flat) for (uint32_t k = 0; k < n; k++) ix[k] = voff + k;
 +        else for (uint32_t k = 0; k < n; k++) ix[k] = voff + tri[k];
++        first = rg_off(0, ipos) / 4u;
 +    }
 +    if (gen >= 0) s_arena[gen].last_use = s_rg_w[0];   /* the half is read until this draw is done */
 +    SplitTnlR *r = split_reserve(K_TNLR, sizeof *r);
 +    memcpy(r->box, p->box, sizeof r->box);
 +    r->ntri = p->ntri;
 +    r->nrefs = vcount;
-+    r->first = rg_off(0, ipos) / 4u;
++    r->first = first;
++    s_pidx_next = first + n;
++    s_pidx_last_id = params_id;
++    s_pidx_last_serial = s_ge_render_serial;
 +    r->param = rg_off(1, s_rg_par_pos);
 +    r->voff = voff;
 +    r->amin = ge.atest_enable ? nat_alpha_min(pp, vmin) : 0u;   /* no test, nothing to prove */
@@ -2041,9 +2513,11 @@ index daf2aead..8a89d161 100644
 +            if (!from) from = now;
 +            if (now - from >= 10000000000ull) {
 +                fprintf(stderr, "NATSTATS 10 s: %lu ranges from the cache, %lu converted into it, %lu converted for one draw, %.1f MB "
-+                        "hashed; %u entries, %lu arena switches (%lu to lay it out again), %lu table clears\n", s_nat_hits, s_nat_converts,
-+                        s_nat_draw_converts, (double)s_nat_hash_bytes / 1e6, s_nat_n, s_nat_switches, s_nat_relayouts, s_nat_clears);
-+                s_nat_hits = s_nat_converts = s_nat_draw_converts = 0;
++                        "hashed; %u entries, %lu arena switches (%lu to lay it out again), %lu table clears; %lu draws from kept indices, "
++                        "%lu sublists' indices kept, %llu draws apart for where their kept indices were, %lu laid out again\n", s_nat_hits,
++                        s_nat_converts, s_nat_draw_converts, (double)s_nat_hash_bytes / 1e6, s_nat_n, s_nat_switches, s_nat_relayouts,
++                        s_nat_clears, s_pidx_draws, s_pidx_builds, (unsigned long long)s_pidx_lost, s_pidx_relayouts);
++                s_nat_hits = s_nat_converts = s_nat_draw_converts = s_pidx_draws = s_pidx_builds = 0;
 +                s_nat_hash_bytes = 0;
 +                from = now;
 +            }
@@ -2165,7 +2639,7 @@ index daf2aead..8a89d161 100644
 +
 +/* (ge_worker.c) `fn` with a copy of `arg` on the back, after everything posted before; frame_end: a present (dev timing) */
 +void ge_split_post(void (*fn)(const void *), const void *arg, uint32_t bytes, int frame_end) {
-+    if (frame_end) nat_frame_end();
++    if (frame_end) { nat_frame_end(); if (s_rg_on > 0) pidx_frame_end(); }
 +    if (frame_end && s_ldump_f) fprintf(s_ldump_f, "P\n");
 +    SplitPost *r = split_reserve(K_POST, (uint32_t)sizeof *r + bytes);
 +    r->fn = fn;
