@@ -344,7 +344,8 @@ void ge_worker_present(uint32_t fb, int fmt, uint32_t stride);
 void ge_worker_set_presenter(void (*present)(uint32_t fb, int fmt, uint32_t stride));
 void ge_worker_stop(void);
 
-/* a frame to the screen: on the GE worker's thread (runtime/ge_worker.c), after the lists before it */
+/* a frame to the screen: on the GE worker's thread (runtime/ge_worker.c), after the lists before it. A frame the GE did not draw
+ * (in main RAM, or written by the CPU) is converted here; a GE frame that cannot be presented ends the module. */
 static void brick_present_now(uint32_t fbaddr, int fmt, uint32_t stride)
 {
 	const int res = gegpu_present(fbaddr, fmt, stride);
@@ -352,10 +353,10 @@ static void brick_present_now(uint32_t fbaddr, int fmt, uint32_t stride)
 		count_present(1);
 		return;
 	}
-	if (res == GEGPU_PRESENT_TARGET_FAILED) {
-		GeGpuFbDescriptor d = { fbaddr, (uint32_t)fmt, stride, 480, 272 };
-		if (gegpu_sync_guest_fb(&d) == GEGPU_SYNC_FAILED)
-			return;
+	if (res != GEGPU_PRESENT_NOT_RESIDENT) {
+		fprintf(stderr, "brick: the GE's frame at 0x%08x could not be presented (%d): the module ends\n", fbaddr, res);
+		fflush(stderr);
+		_exit(4);
 	}
 	for (int y = 0; y < 272; y++)
 		for (int x = 0; x < 480; x++)
