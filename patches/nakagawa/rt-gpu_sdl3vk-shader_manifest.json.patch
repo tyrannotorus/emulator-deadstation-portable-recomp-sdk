@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shader_manifest.json b/src/rt/gpu_sdl3vk/shader_manifest.json
-index 284ab45c..53572100 100644
+index 284ab45c..c9ec18c1 100644
 --- a/src/rt/gpu_sdl3vk/shader_manifest.json
 +++ b/src/rt/gpu_sdl3vk/shader_manifest.json
 @@ -1,39 +1,39 @@
@@ -37,7 +37,7 @@ index 284ab45c..53572100 100644
 -      "source_sha256": "135f7d908cca971ccf4493c3d5d22dd51492c323ac02d5a0562f71cf2894cda0",
 -      "spirv_bytes": 35408,
 -      "spirv_sha256": "4c4b160805e64c10fcd49f53a31d40523cd71606ea2ebd1070da26973c16dc6e",
-+      "source_sha256": "fbc4f7064b72db9bc6b0751d2cc7ad97450cd3bc0118dde929d50d3d723aaf15",
++      "source_sha256": "0a715398f189e66ff312315875be4748dbc6306a5071bb852d05c1c0413c055b",
 +      "spirv_bytes": 36032,
 +      "spirv_sha256": "42a6b6d8b67709023d7509659b51caf07fcd1e22a3370c932308bc5f69b3a0a1",
        "stage": "frag"

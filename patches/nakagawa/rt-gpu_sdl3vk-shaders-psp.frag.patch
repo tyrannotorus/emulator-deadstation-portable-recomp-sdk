@@ -1,5 +1,5 @@
 diff --git a/src/rt/gpu_sdl3vk/shaders/psp.frag b/src/rt/gpu_sdl3vk/shaders/psp.frag
-index a8181551..e2b1d6de 100644
+index a8181551..a451c468 100644
 --- a/src/rt/gpu_sdl3vk/shaders/psp.frag
 +++ b/src/rt/gpu_sdl3vk/shaders/psp.frag
 @@ -1,108 +1,109 @@
@@ -43,7 +43,7 @@ index a8181551..e2b1d6de 100644
 + * blended), k_fold (the blend's factors folded here), k_aout (what output 0's alpha carries), k_general (the colour's general form),
 + * k_simple (dev): all known from the
 + * pipeline's place in ge_gpu.c's fixed set, so each pipeline's shader does only its own part (a Mali-G31 pays every
-+ * instruction of every fragment: the general forms cost the RG40XXH's seed-42 fight twice the old build's fragment cycles). */
++ * instruction of every fragment: the general forms in every pipeline cost the RG40XXH twice the fragment cycles). */
 +precision highp float;
 +precision highp int;
 +/* Colours in half precision (mediump: the vertex colours, the texel, the native path's colour arithmetic, the outputs): they are

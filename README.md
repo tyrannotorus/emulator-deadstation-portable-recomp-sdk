@@ -44,11 +44,23 @@ The translator and the runtime's base are [Nakagawa Recomp](https://github.com/J
 - `runtime/`: the SDK's own runtime parts: HLE handlers Nakagawa hasn't got (`hle_sdk.c`), the GE worker, the game image builder,
   and the handheld's backend (`brick/`: Vulkan presenter, panel, ALSA sound, pad, the link to Deadstation Portable).
 - `tools/`: `prepare-game.sh` (a disc to translated C), `translate-game.sh` (the translation again; `--if-stale`: only when the
-  translator changed, which a module's build runs), `vfpu_operands.py` (VFPU operands as constant register references, quads in
+  translator changed, which a module's build runs), `build-module.sh` and `pack-module.sh` (a module built, and packed for the
+  Recomp Store, from its folder), `patch-gen.py` (a module's changes to its translated game, from its `patches.toml`), `vfpu_operands.py` (VFPU operands as constant register references, quads in
   main RAM as one 16-byte access), `native_calls.py` (the translator's last step: direct calls to leaf functions without a
   return-boundary record, static tail transfers as native tail calls, loop yields counted down in a local), `promote_registers.py`
   (guest registers, VFPU registers included, into C locals), `chdcd2iso.c` (a CD-type CHD of a
   PSP disc back to its ISO), `chdsha1.c`, `psp_iso.py`, `toolchain/tg5040.cmake`.
+
+### A module's folder
+
+`module.cfg` (the manifest), `store.json` (the Recomp Store's page, and `repo`, where its releases are), `CMakeLists.txt`
+(`cmake/nakagawa.cmake`'s game, with the module's sources), `src/` (its hooks, below), and `patches.toml`, optional: the
+module's changes to its translated game, each replacing a translated instruction named by its exact text (`declarations`, the
+module's functions they call; `[[patch]]`, each with `name`, `old` and `new`). From the module's folder:
+
+    sdk/tools/prepare-game.sh DISC.chd WORK      # the game's code to C (WORK outside every repository)
+    TG5040_ROOT=... sdk/tools/build-module.sh WORK
+    TG5040_ROOT=... sdk/tools/pack-module.sh     # build-brick/package: the release archive and its catalog.cfg
 
 ### A module's hooks (all optional, weak)
 

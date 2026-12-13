@@ -441,9 +441,56 @@ static void frame_timing(uint64_t handoff_ns)
 	}
 }
 
+/* (dev) DSP_FREEZE=FIRST,STEP,COUNT[,SECONDS[,PAIR]]: the game held for SECONDS (2) at game frames FIRST, FIRST + STEP, ... (and
+ * PAIR frames after each), the picture on the screen meanwhile, /tmp/recomp-frozen naming the frame while it is held (a run's
+ * script takes its picture then). DSP_FRAMELOG=1: the frame count in the log each second. */
+static uint64_t now_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+static void dev_freeze(void)
+{
+	static int init, n_left, secs = 2, pair, paired;
+	static unsigned frame, next, step, log_on;
+	frame++;
+	if (!init) {
+		init = 1;
+		const char *e = getenv("DSP_FREEZE");
+		if (e && sscanf(e, "%u,%u,%d,%d,%d", &next, &step, &n_left, &secs, &pair) < 3)
+			n_left = 0;
+		log_on = getenv("DSP_FRAMELOG") != NULL;
+	}
+	if (log_on && frame % 60u == 0u)
+		fprintf(stderr, "recomp: frame %u at %llu ms\n", frame, (unsigned long long)now_ms());
+	if (n_left <= 0 || frame != next + (paired ? (unsigned)pair : 0u))
+		return;
+	fprintf(stderr, "recomp: held frame %u\n", frame);
+	FILE *f = fopen("/tmp/recomp-frozen", "w");
+	if (f) {
+		fprintf(f, "%u\n", frame);
+		fclose(f);
+	}
+	const uint64_t until = now_ms() + (uint64_t)secs * 1000u;
+	while (now_ms() < until) {
+		struct timespec t = { 0, 20000000 };
+		nanosleep(&t, NULL);
+	}
+	remove("/tmp/recomp-frozen");
+	if (pair > 0 && !paired) {
+		paired = 1;
+		return;
+	}
+	paired = 0;
+	n_left--;
+	next += step;
+}
+
 int __wrap_gui_present(uint32_t fbaddr, int fmt, uint32_t stride)
 {
 	brick_init();
+	dev_freeze();
 	if (sdk_module_frame)
 		sdk_module_frame();
 	brick_host_frame();	/* hosted: ready after the first frame, held here while Deadstation's menu is up */

@@ -1,5 +1,5 @@
 diff --git a/src/rt/ge.c b/src/rt/ge.c
-index daf2aead..d07f2d44 100644
+index daf2aead..d73fca1c 100644
 --- a/src/rt/ge.c
 +++ b/src/rt/ge.c
 @@ -175,7 +175,13 @@ enum {
@@ -171,7 +171,7 @@ index daf2aead..d07f2d44 100644
 - * 1/3-2/3 mixes use the same integer formulas as PPSSPP's decoder, our reference.
 + * Color endpoints are 565 with red in the HIGH bits and blue in the low ones, as on PC and as
 + * PPSSPP's DXTDecoder::DecodeColors reads them (not the 5650 texel format, red low: read that way
-+ * the character select's character cards came out red and blue swapped, Dampierre's yellow coat
++ * a DXT texture's red and blue come out swapped, its yellows
 + * cyan), expanded by bit replication; the 1/3-2/3 mixes are PPSSPP's integer formulas.
   * DXT textures are never swizzled: the 4x4 block tiling IS the storage layout. */
 +static void dxt_endpoint(uint32_t c, int *r, int *g, int *b) {
@@ -1520,7 +1520,7 @@ index daf2aead..d07f2d44 100644
 -        s_ge_state_serial++;   /* any command may change state that light_consts() caches */
 +        if (s_xr_on) xl_rec_word(op, addr - 4u, addr);
 +        /* A run of one matrix's data words (bones, world, view, projection, texgen: most
-+         * of a fight's ~33,000 commands a frame) in one loop: each word decoded and stored as its handler does (written while the
++         * of a 3D frame's tens of thousands of commands) in one loop: each word decoded and stored as its handler does (written while the
 +         * cursor is in range, the cursor always advanced), the stall address honoured word by word, the command word and the
 +         * list's signature kept as the loop below keeps them. */
 +        if (cmd == 0x2Bu || cmd == 0x3Bu || cmd == 0x3Du || cmd == 0x3Fu || cmd == 0x41u) {

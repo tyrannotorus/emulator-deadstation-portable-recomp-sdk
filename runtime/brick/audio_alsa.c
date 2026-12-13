@@ -20,7 +20,7 @@
 /* The fill a ring reports to the guest is net of this many frames. A blocking output returns to the guest once its ring holds two of
  * its blocks or less, and its thread runs again only at a scheduler boundary: with the game's logic busy a whole frame or more, a
  * ring holding two blocks of 768 drained below a period before the next block came, and played a gap of silence some 25 times in
- * 5 s (a crackle all through a fight). Two periods more in every ring: some 23 ms of latency more. */
+ * 5 s (a crackle all through play). Two periods more in every ring: some 23 ms of latency more. */
 #define RESERVE (PERIOD * 2)
 
 typedef struct {

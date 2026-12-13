@@ -2,7 +2,7 @@
 # The game's code to C (WORK/gen) from WORK/EBOOT.elf, made by tools/prepare-game.sh: tools/translate-game.sh [--if-stale] WORK
 # WORK/gen/translator.sha256 names the translator that wrote it (every Python file of nakagawa-recomp/tools, patches applied, and
 # tools/vfpu_operands.py and tools/native_calls.py);
-# --if-stale (a module's tools/build.sh) translates again only when that differs, so a new SDK never builds old C.
+# --if-stale (tools/build-module.sh) translates again only when that differs, so a new SDK never builds old C.
 STALE=""
 [ "$1" = "--if-stale" ] && { STALE=1; shift; }
 W=$(realpath -m "${1:?usage: tools/translate-game.sh [--if-stale] WORK}")

@@ -185,7 +185,7 @@ function(nakagawa_add_game exe)
     target_compile_options(${exe} PRIVATE -O2 -w ${NK_COMMON_FLAGS} -fomit-frame-pointer -ffunction-sections)
     # NK_SAMPLE_PROFILE (a sample profile of the game's play on the Brick, from its line tables: local/dev/sample-profile.py; kept
     # out of the repos with the rest of a title's derived data): the translated chunks optimised for where their time goes
-    # (branch layout, inlining, register allocation; Soulcalibur's fights: the game thread 4% faster, 40% fewer late frames).
+    # (branch layout, inlining, register allocation: a game's thread some 4% faster in play, its late frames fewer).
     # NK_PROFILE_LINES: the line tables such a profile is read against (the code is the same as without).
     if(NK_SAMPLE_PROFILE OR NK_PROFILE_LINES)
         target_compile_options(${exe} PRIVATE -gline-tables-only -fdebug-info-for-profiling)
