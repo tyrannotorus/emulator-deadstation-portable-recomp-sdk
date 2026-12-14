@@ -1,0 +1,18 @@
+diff --git a/src/rt/iso_unavailable.c b/src/rt/iso_unavailable.c
+index e59ff558..d4204673 100644
+--- a/src/rt/iso_unavailable.c
++++ b/src/rt/iso_unavailable.c
+@@ -42,6 +42,13 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
+     return -1;
+ }
+ 
++int iso_ready(uint32_t lba, uint32_t offset, uint32_t bytes) {
++    (void)lba;
++    (void)offset;
++    (void)bytes;
++    return 1;
++}
++
+ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
+     (void)lba;
+     (void)offset;

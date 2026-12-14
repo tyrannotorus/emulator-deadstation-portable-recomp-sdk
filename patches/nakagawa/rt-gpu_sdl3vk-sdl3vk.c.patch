@@ -1,0 +1,58 @@
+diff --git a/src/rt/gpu_sdl3vk/sdl3vk.c b/src/rt/gpu_sdl3vk/sdl3vk.c
+index 948a840a..678dbc68 100644
+--- a/src/rt/gpu_sdl3vk/sdl3vk.c
++++ b/src/rt/gpu_sdl3vk/sdl3vk.c
+@@ -30,6 +30,7 @@
+ #include "../videorec.h"
+ #include "../recomp.h"   /* sr_parse_display_bounds, sr_pick_display */
+ #include "../sr_coro.h"
++#include "ge_gpu.h"   /* gegpu_pick_readback_mem_type */
+ 
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_vulkan.h>
+@@ -1622,35 +1623,9 @@ static void cap_free_buffer(CapBuffer *c) {
+     memset(c, 0, sizeof *c);
+ }
+ 
+-/* The memory type for a buffer the CPU reads back, from the device's per-type property flags
+- * and the buffer's allowed type bits. A HOST_CACHED type comes first, as
+- * gegpu_pick_host_mem_type (ge_gpu.c) chooses for the GE readbacks: the first
+- * HOST_VISIBLE|HOST_COHERENT type is usually uncached write-combined memory, where every CPU
+- * read goes to memory, and reading a 4x frame back from it took about a second (#1296). In
+- * order: cached and coherent; cached (*noncoherent set: invalidate after the copy fence);
+- * coherent; any host-visible type. UINT32_MAX when no type is host-visible. */
+-static uint32_t cap_pick_mem_type(const uint32_t *type_flags, uint32_t type_count,
+-                                  uint32_t allowed_bits, int *noncoherent) {
+-    static const uint32_t want[4] = {
+-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+-            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+-    };
+-    for (unsigned k = 0; k < 4u; k++)
+-        for (uint32_t i = 0; i < type_count && i < 32u; i++)
+-            if ((allowed_bits & (1u << i)) && (type_flags[i] & want[k]) == want[k]) {
+-                if (noncoherent)
+-                    *noncoherent = (type_flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0u;
+-                return i;
+-            }
+-    return UINT32_MAX;
+-}
+-
+ /* The readback buffer is allocated from THIS buffer's own VkBufferMemoryRequirements
+  * (size/alignment/memory-type bits) -- never from another object's requirements -- and is
+- * grown lazily. The memory type comes from cap_pick_mem_type; on a non-coherent type the
++ * grown lazily. The memory type comes from gegpu_pick_readback_mem_type; on a non-coherent type the
+  * host must invalidate the mapped range after the copy fence completes
+  * (cap_invalidate_readback). */
+ static int cap_ensure(CapBuffer *c, uint32_t w, uint32_t h) {
+@@ -1670,7 +1645,7 @@ static int cap_ensure(CapBuffer *c, uint32_t w, uint32_t h) {
+     uint32_t type_flags[VK_MAX_MEMORY_TYPES];
+     for (uint32_t i = 0; i < mp.memoryTypeCount && i < VK_MAX_MEMORY_TYPES; i++)
+         type_flags[i] = (uint32_t)mp.memoryTypes[i].propertyFlags;
+-    uint32_t mtype = cap_pick_mem_type(type_flags, mp.memoryTypeCount, mr.memoryTypeBits,
++    uint32_t mtype = gegpu_pick_readback_mem_type(type_flags, mp.memoryTypeCount, mr.memoryTypeBits,
+                                        &c->noncoherent);
+     if (mtype == UINT32_MAX) { cap_free_buffer(c); return 0; }
+     c->mem_flags = type_flags[mtype];

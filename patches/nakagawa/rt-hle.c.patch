@@ -1,5 +1,5 @@
 diff --git a/src/rt/hle.c b/src/rt/hle.c
-index 36ebfffe..1e777c9f 100644
+index 36ebfffe..5829598d 100644
 --- a/src/rt/hle.c
 +++ b/src/rt/hle.c
 @@ -80,12 +80,20 @@ static void hle_unsupported_summary(void) {
@@ -48,6 +48,19 @@ index 36ebfffe..1e777c9f 100644
      return result;
  }
  
+@@ -2345,9 +2366,9 @@ static uint64_t s_quit_stop_deadline_us;
+  * run goes on: the guest's callback window is open, or a savedata dialog it started is still
+  * running inside that window, so a quit does not cut off a save in progress (the pause
+  * overlay's Quit is refused for the same reason). Returns 1 once the run should end; the window
+- * bounds the wait, so a guest that never finishes cannot hold the player open. The stop lands
+- * only between guest slices, never inside the sceUtilitySavedataUpdate call that writes the
+- * save (sr_savedata_execute_sized runs within it), so no write is cut off halfway. */
++ * bounds the wait, so a guest that never finishes cannot hold the player open. A save the
++ * savedata thread is writing is never cut off halfway: the process's exit waits for it
++ * (hle_utility.c). */
+ int sr_exit_request_stop_due(void) {
+     if (!s_quit_stop_armed) {
+         s_quit_stop_armed = 1;
 @@ -3799,6 +3820,7 @@ static const char *hle_watchdog_nid_name(uint32_t nid) {
      return e ? e->name : sr_nid_name(nid);
  }

@@ -1,8 +1,31 @@
 diff --git a/src/rt/hle_data.c b/src/rt/hle_data.c
-index 12f2a9a9..ea577e8d 100644
+index 12f2a9a9..258dea3c 100644
 --- a/src/rt/hle_data.c
 +++ b/src/rt/hle_data.c
-@@ -2791,13 +2791,25 @@ uint32_t io_async_complete_fd(uint32_t fd) {
+@@ -2722,6 +2722,13 @@ uint32_t io_async_complete_fd(uint32_t fd) {
+     if (fd >= sizeof(s_fds) / sizeof(s_fds[0]))
+         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+     Fd *entry = &s_fds[fd];
++    if (entry->async.state == IO_ASYNC_PENDING && entry->async.op == IO_ASYNC_READ) {
++        /* a read the disc's decoders still work on: this thread sleeps meanwhile, the request still pending (the dispatch
++         * tick below completes a read only once it is ready, so only a waiting caller sleeps here). Another thread's
++         * import may complete it then. The read itself never waits (io_read_now). */
++        io_read_wait(fd, entry->async.a2);
++        if (entry->async.state == IO_ASYNC_COMPLETE) return 0u;
++    }
+     IoAsyncRequest request = entry->async;
+     if (request.state != IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_NO_ASYNC;
+     int64_t result = (int64_t)(int32_t)SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+@@ -2738,7 +2745,7 @@ uint32_t io_async_complete_fd(uint32_t fd) {
+         if (request.op == IO_ASYNC_READ) {
+             cpu.r[5] = request.a1;
+             cpu.r[6] = request.a2;
+-            result = io_async_result_u32(h_IoRead(&cpu));
++            result = io_async_result_u32(io_read_now(&cpu));
+         } else if (request.op == IO_ASYNC_WRITE) {
+             cpu.r[5] = request.a1;
+             cpu.r[6] = request.a2;
+@@ -2791,13 +2798,25 @@ uint32_t io_async_complete_fd(uint32_t fd) {
      return 0u;
  }
  
@@ -28,13 +51,18 @@ index 12f2a9a9..ea577e8d 100644
          if (request->state != IO_ASYNC_PENDING ||
              s_io_dispatch_epoch - request->submitted_epoch < 2u)
              continue;
-@@ -2808,6 +2820,9 @@ void io_async_dispatch_tick(void) {
+@@ -2808,6 +2827,14 @@ void io_async_dispatch_tick(void) {
              selected_sequence = request->sequence;
          }
      }
 +#ifdef SR_GE_NATIVE
 +    if (!pending) g_io_async_maybe_pending = 0;
 +#endif
++    /* a read whose disc bytes are still being decoded waits for a later import: completing it here would make this
++     * thread, whichever it is, wait for them */
++    if (selected != UINT32_MAX && s_fds[selected].async.op == IO_ASYNC_READ &&
++        !io_read_ready(selected, s_fds[selected].async.a2))
++        return;
      if (selected != UINT32_MAX) (void)io_async_complete_fd(selected);
  }
  #ifdef SR_HLE_THREAD_SELFTEST

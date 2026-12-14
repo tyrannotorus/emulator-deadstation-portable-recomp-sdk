@@ -1,0 +1,16 @@
+diff --git a/src/rt/savedata.c b/src/rt/savedata.c
+index 673f5b94..990f6ce9 100644
+--- a/src/rt/savedata.c
++++ b/src/rt/savedata.c
+@@ -2836,6 +2836,11 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
+     return r;
+ }
+ 
++/* the error the operation in `param` ends with when its work cannot be run at all */
++uint32_t sr_savedata_refused(uint32_t param) {
++    return savedata_access_error(param && sr_guest_span_readable(param + SDP_mode, 4u) ? MEM_R32(param + SDP_mode) : ~0u);
++}
++
+ /* Internal callers pass a full-sized (0x600-byte) block. */
+ uint32_t sr_savedata_execute(uint32_t param) {
+     return sr_savedata_execute_sized(param, 0x600u);

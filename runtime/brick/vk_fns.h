@@ -32,7 +32,7 @@ extern "C" {
 	X(vkDestroyFence) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) \
 	X(vkDestroyPipelineCache) X(vkDestroyPipelineLayout) X(vkDestroyQueryPool) X(vkDestroyRenderPass) \
 	X(vkDestroySampler) X(vkDestroyShaderModule) X(vkDeviceWaitIdle) X(vkEndCommandBuffer) X(vkFreeDescriptorSets) \
-	X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetFenceStatus) X(vkGetImageMemoryRequirements) \
+	X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetFenceStatus) X(vkGetImageMemoryRequirements) X(vkInvalidateMappedMemoryRanges) \
 	X(vkGetPipelineCacheData) X(vkGetQueryPoolResults) X(vkMapMemory) X(vkQueueSubmit) X(vkResetCommandBuffer) \
 	X(vkResetFences) X(vkUnmapMemory) X(vkUpdateDescriptorSets) X(vkWaitForFences)
 

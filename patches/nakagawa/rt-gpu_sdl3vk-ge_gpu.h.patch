@@ -1,0 +1,16 @@
+diff --git a/src/rt/gpu_sdl3vk/ge_gpu.h b/src/rt/gpu_sdl3vk/ge_gpu.h
+index 5af5ea7d..79a94692 100644
+--- a/src/rt/gpu_sdl3vk/ge_gpu.h
++++ b/src/rt/gpu_sdl3vk/ge_gpu.h
+@@ -89,6 +89,11 @@ int gegpu_validate_guest_fb_descriptor(const GeGpuFbDescriptor *desc,
+  * host-visible and host-coherent. */
+ uint32_t gegpu_pick_host_mem_type(const uint32_t *type_flags, uint32_t type_count,
+                                   uint32_t allowed_bits, int cpu_reads);
++/* Memory type for a buffer only the GPU writes and the CPU reads (a readback). In order: cached and coherent; cached
++ * (*noncoherent set: the mapped range is invalidated after the copy's fence, before the CPU reads it); coherent; any
++ * host-visible type. UINT32_MAX when no allowed type is host-visible. */
++uint32_t gegpu_pick_readback_mem_type(const uint32_t *type_flags, uint32_t type_count,
++                                      uint32_t allowed_bits, int *noncoherent);
+ 
+ typedef enum GeGpuSyncResult {
+     GEGPU_SYNC_FAILED = -1,

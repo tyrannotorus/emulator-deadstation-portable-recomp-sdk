@@ -1,0 +1,15 @@
+diff --git a/src/core/nk_iso.h b/src/core/nk_iso.h
+index 502b1528..3e856676 100644
+--- a/src/core/nk_iso.h
++++ b/src/core/nk_iso.h
+@@ -66,6 +66,10 @@ int nk_iso_reader_lookup(NkIsoReader *reader, const char *path, uint32_t *out_lb
+  * Returns bytes read, or -1 on error.
+  */
+ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void *dst, uint32_t bytes);
++/* 1 when the bytes nk_iso_reader_read would read are at hand (always, for a plain image); for a CHD the first of their
++ * hunks are asked for from its decoders and 0 is returned while any is still being decoded, so a caller can wait
++ * without holding its thread */
++int nk_iso_reader_ready(NkIsoReader *reader, uint32_t lba, uint64_t offset, uint32_t bytes);
+ 
+ /* Return the directory entry at 0-based index in directory at dir_path.
+  * Returns 1 on success, 0 on end of directory, -1 on invalid / not a directory.

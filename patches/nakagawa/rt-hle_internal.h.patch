@@ -1,14 +1,36 @@
 diff --git a/src/rt/hle_internal.h b/src/rt/hle_internal.h
-index 5b7606bf..0d674a1b 100644
+index 5b7606bf..d7b19603 100644
 --- a/src/rt/hle_internal.h
 +++ b/src/rt/hle_internal.h
-@@ -406,6 +406,9 @@ typedef struct {
+@@ -406,6 +406,11 @@ typedef struct {
       * element produces exactly one message and a reset stream can report the next one. */
      int rejectNamed;
      char path[512]; SrPsmfQueue q[PSMF_TRACKS][PSMF_Q_STAGES];
-+    /* the picture last handed out, rows of lastPicRowBytes, to write again into the buffer of
-+     * a call that steps no picture (scePsmfPlayerGetVideoData) */
-+    uint8_t *lastPic; uint32_t lastPicRowBytes, lastPicRows, lastPicCap;
++    /* the picture last handed out (scePsmfPlayerGetVideoData): rows of lastPicRowBytes, and the guest buffers that hold
++     * it (picBuf[0] the one it was written into, picStride[] their row pitch in bytes); a call that steps no picture
++     * copies it into a buffer that does not hold it yet */
++    uint32_t lastPicRowBytes, lastPicRows;
++    uint32_t picBuf[4], picStride[4], picBufN;
  } SrPsmfPlayer;
  
  /* ---- PSMF A/V offset where pictures are presented and audio is played (issue #279) -------
+@@ -1362,6 +1367,8 @@ int io_host_seek(FILE *host, uint32_t offset);
+ int io_restore_truncated_gap(Fd *f);
+ uint32_t h_IoWrite(CpuState *s);
+ uint32_t h_IoRead(CpuState *s);
++/* (hle_io.c) h_IoRead without its wait for the disc: an async read's completion, which has waited already */
++uint32_t io_read_now(CpuState *s);
+ uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence, const char *api, uint32_t *position);
+ uint32_t h_IoLseek32(CpuState *s);
+ /* The volatile-memory lock handlers (hle_kernel_memory.c); hle_power.c registers their scePower
+@@ -1372,6 +1379,10 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
+ uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
+ int io_memstick_capacity(uint32_t info[5]);
+ uint32_t io_async_complete_fd(uint32_t fd);
++/* (hle_io.c) 1 when a read of `count` from fd would find its disc bytes decoded, or reads none from the disc */
++int io_read_ready(uint32_t fd, uint32_t count);
++/* (hle_io.c) the calling guest thread asleep until a read of `count` from fd finds its disc bytes decoded */
++void io_read_wait(uint32_t fd, uint32_t count);
+ void io_async_dispatch_tick(void);
+ void hle_register_iofilemgr_handlers(void);
+ extern uint32_t g_audio_bufs[9][4];

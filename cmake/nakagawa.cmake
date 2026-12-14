@@ -176,9 +176,11 @@ function(nakagawa_add_game exe)
     if(NOT _chunks)
         message(FATAL_ERROR "nakagawa_add_game: no generated chunks in ${ARG_GEN} (tools/prepare-game.sh)")
     endif()
-    add_executable(${exe} "${ARG_GEN}/game.c" ${_chunks} "${NK_SDK_DIR}/runtime/hle_sdk.c" ${ARG_SOURCES})
+    add_executable(${exe} "${ARG_GEN}/game.c" ${_chunks} "${NK_SDK_DIR}/runtime/hle_sdk.c" "${NK_SDK_DIR}/runtime/deflate.c"
+            ${ARG_SOURCES})
     # (the runtime's internal headers: its own libavutil for the ATRAC decoder's, never the system's)
     set_source_files_properties("${NK_SDK_DIR}/runtime/hle_sdk.c" PROPERTIES INCLUDE_DIRECTORIES "${NK_DIR}/src/rt/atrac3p;${NK_DIR}/src/rt;${NK_DIR}/src/core")
+    set_source_files_properties("${NK_SDK_DIR}/runtime/deflate.c" PROPERTIES INCLUDE_DIRECTORIES "${NK_DIR}/src/rt;${NK_DIR}/src/core;${NK_DIR}/third_party")
     target_include_directories(${exe} PRIVATE "${ARG_GEN}")
     # the translated chunks without a frame pointer: one more register for their guest registers in C locals (the runtime keeps
     # frame pointers: the profiler and __builtin_frame_address)

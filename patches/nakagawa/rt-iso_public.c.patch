@@ -1,0 +1,18 @@
+diff --git a/src/rt/iso_public.c b/src/rt/iso_public.c
+index 7e121763..af04cab5 100644
+--- a/src/rt/iso_public.c
++++ b/src/rt/iso_public.c
+@@ -247,6 +247,13 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
+     return rc;
+ }
+ 
++int iso_ready(uint32_t lba, uint32_t offset, uint32_t bytes) {
++    ISO_LOCK();
++    const int ready = ensure_reader_locked() != 0 || nk_iso_reader_ready(s_reader, lba, (uint64_t)offset, bytes);
++    ISO_UNLOCK();
++    return ready;
++}
++
+ int iso_sector_count(uint32_t *out_sectors) {
+     if (!out_sectors) return -1;
+     ISO_LOCK();

@@ -1,31 +1,168 @@
 diff --git a/src/core/nk_iso.c b/src/core/nk_iso.c
-index 7d001c42..0a3b4961 100644
+index 7d001c42..3a8a84d9 100644
 --- a/src/core/nk_iso.c
 +++ b/src/core/nk_iso.c
-@@ -25,6 +25,10 @@
+@@ -25,6 +25,11 @@
  #ifndef NK_ISO_NO_PLAYER_EXTRAS
  #include "nk_platform.h"
  #endif
 +#ifdef NK_ISO_CHD
 +#include <libchdr/chd.h>
 +#include <libchdr/cdrom.h>
++#include <pthread.h>
 +#endif
  #include <ctype.h>
  #include <stdio.h>
  #include <stdlib.h>
-@@ -106,8 +110,71 @@ struct NkIsoReader {
+@@ -100,14 +105,264 @@ static inline int64_t nk_iso_ftell64(FILE *f) {
+ #endif
+ }
+ 
++#ifdef NK_ISO_CHD
++#define CHD_SLOTS 224u    /* hunks kept (a CD-type hunk: 8 sectors): two reads of CHD_READY_MAX at once and their read-ahead */
++#define CHD_AHEAD 32u     /* hunks decoded past the ones asked for */
++#define CHD_READY_MAX 72u /* the most hunks a readiness check asks for at once (a 1 MB read) */
++#define CHD_DECODERS 3u   /* threads decoding, each with its own handle on the file */
++enum { CHD_EMPTY, CHD_DECODING, CHD_READY, CHD_FAILED };
++typedef struct {
++    pthread_t thread[CHD_DECODERS];
++    chd_file *file[CHD_DECODERS];  /* [0] is the reader's own (NkIsoReader.chd) */
++    unsigned started;
++    pthread_mutex_t m;
++    pthread_cond_t to_decoder, to_reader;
++    int quit;
++    uint32_t lo, hi;               /* the hunks asked for: [lo, hi); decoded in order, then [hi, hi + CHD_AHEAD) */
++    uint32_t held;                 /* the slot the reader copies from (not reused meanwhile) */
++    uint32_t hunks;
++    int16_t *where;                /* each hunk's slot, -1 when it has none */
++    uint64_t tick;
++    struct { uint32_t hunk; int state; uint64_t used; uint8_t *data; } slot[CHD_SLOTS];
++} ChdCache;
++#endif
++
+ struct NkIsoReader {
+     FILE *f;
+     uint64_t file_size;
      uint32_t root_lba;
      uint32_t root_size;
      char volume_id[33];
 +#ifdef NK_ISO_CHD
 +    /* Deadstation Portable's recomp SDK: the disc read from the player's own CHD (patches/nakagawa/0002), CD-type (chdman
-+     * createcd: one MODE1 or MODE1_RAW track, 2448-byte frames) or DVD-type (2048-byte units), one hunk kept */
++     * createcd: one MODE1 or MODE1_RAW track, 2448-byte frames) or DVD-type (2048-byte units). Hunks are decoded on a
++     * thread of the reader's own (chd_decoder), the one asked for first and then the ones after it, so a file read
++     * from start to end finds its hunks decoded: the inflate, its check and the card's reads are not the game's. */
 +    chd_file *chd;
-+    uint32_t chd_unit, chd_data, chd_per_hunk, chd_loaded;
-+    uint8_t *chd_hunk;
++    uint32_t chd_unit, chd_data, chd_per_hunk, chd_hunks;
++    ChdCache cache;
 +#endif
  };
  
++#ifdef NK_ISO_CHD
++static int chd_slot_of(const ChdCache *c, uint32_t hunk) {
++    return hunk < c->hunks ? c->where[hunk] : -1;
++}
++
++/* slot k emptied (its hunk has no slot then) */
++static void chd_slot_empty(ChdCache *c, int k) {
++    if (c->slot[k].state != CHD_EMPTY) c->where[c->slot[k].hunk] = -1;
++    c->slot[k].state = CHD_EMPTY;
++}
++
++/* a slot for a hunk to decode: an empty one, else the least recently used one the reader does not hold and does not
++ * want soon (the hunks asked for and the window after them); -1 when every slot is in use */
++static int chd_slot_free(const ChdCache *c) {
++    int best = -1;
++    for (uint32_t i = 0; i < CHD_SLOTS; i++) {
++        if (c->slot[i].state == CHD_EMPTY) return (int)i;
++        if (c->slot[i].state == CHD_DECODING || i == c->held) continue;
++        const uint32_t h = c->slot[i].hunk;
++        if (h >= c->lo && h < c->hi + CHD_AHEAD) continue;
++        if (best < 0 || c->slot[i].used < c->slot[best].used) best = (int)i;
++    }
++    return best;
++}
++
++typedef struct { NkIsoReader *r; unsigned k; } ChdDecoderArg;
++
++/* a decoder: the first hunk of [lo, hi + CHD_AHEAD) that is not kept or being decoded, with its own handle on the file
++ * (libchdr's file is one thread's) */
++static void *chd_decoder(void *arg) {
++    NkIsoReader *r = ((ChdDecoderArg *)arg)->r;
++    const unsigned me = ((ChdDecoderArg *)arg)->k;
++    free(arg);
++    ChdCache *c = &r->cache;
++    pthread_mutex_lock(&c->m);
++    for (;;) {
++        uint32_t hunk = UINT32_MAX;
++        int k = -1;
++        while (!c->quit) {
++            const uint32_t end = c->hi + CHD_AHEAD < r->chd_hunks ? c->hi + CHD_AHEAD : r->chd_hunks;
++            for (uint32_t h = c->lo; h < end; h++)
++                if (chd_slot_of(c, h) < 0) { hunk = h; break; }
++            if (hunk != UINT32_MAX && (k = chd_slot_free(c)) >= 0) break;
++            hunk = UINT32_MAX;
++            pthread_cond_wait(&c->to_decoder, &c->m);
++        }
++        if (c->quit) break;
++        chd_slot_empty(c, k);
++        c->slot[k].hunk = hunk;
++        c->slot[k].state = CHD_DECODING;
++        c->where[hunk] = (int16_t)k;
++        pthread_mutex_unlock(&c->m);
++        const int ok = chd_read(c->file[me], hunk, c->slot[k].data) == CHDERR_NONE;
++        pthread_mutex_lock(&c->m);
++        c->slot[k].state = ok ? CHD_READY : CHD_FAILED;
++        c->slot[k].used = ++c->tick;
++        if (!ok) fprintf(stderr, "iso: the CHD's hunk %u could not be read\n", hunk);
++        pthread_cond_broadcast(&c->to_reader);
++        pthread_cond_signal(&c->to_decoder);   /* another decoder waiting for a free slot looks again */
++    }
++    pthread_mutex_unlock(&c->m);
++    return NULL;
++}
++
++/* the reader asks for [lo, hi): the window moves there, a failed hunk in it is tried again; the decoders are woken only when
++ * that is new to them. Holds c->m. */
++static void chd_ask_locked(ChdCache *c, uint32_t lo, uint32_t hi) {
++    int news = lo != c->lo || hi != c->hi;
++    c->lo = lo;
++    c->hi = hi;
++    for (uint32_t h = lo; h < hi; h++) {
++        const int k = chd_slot_of(c, h);
++        if (k >= 0 && c->slot[k].state == CHD_FAILED) chd_slot_empty(c, k), news = 1;
++    }
++    if (news) pthread_cond_broadcast(&c->to_decoder);
++}
++
++/* hunk's decoded bytes, held for the reader until its next call (waiting for a decoder when it has not been decoded);
++ * NULL when the hunk cannot be read */
++static const uint8_t *chd_hunk(NkIsoReader *r, uint32_t hunk) {
++    ChdCache *c = &r->cache;
++    if (hunk >= c->hunks) {
++        fprintf(stderr, "iso: a read of the CHD's hunk %u, past its %u\n", hunk, c->hunks);
++        return NULL;
++    }
++    pthread_mutex_lock(&c->m);
++    c->held = UINT32_MAX;
++    /* the hunk continues the reader's run (it stays asked for with the rest of it) or starts another */
++    if (hunk >= c->lo && hunk < c->hi) chd_ask_locked(c, hunk, c->hi);
++    else chd_ask_locked(c, hunk, hunk + 1u);
++    int k;
++    while ((k = chd_slot_of(c, hunk)) < 0 || c->slot[k].state == CHD_DECODING)
++        pthread_cond_wait(&c->to_reader, &c->m);
++    const uint8_t *data = NULL;
++    if (c->slot[k].state == CHD_READY) {
++        data = c->slot[k].data;
++        c->slot[k].used = ++c->tick;
++        c->held = (uint32_t)k;
++    } else {
++        chd_slot_empty(c, k);
++    }
++    pthread_mutex_unlock(&c->m);
++    return data;
++}
++#endif
++
 +/* bytes of the image at pos: the plain file's, or the CHD's sectors */
 +static size_t nk_iso_reader_pread(NkIsoReader *reader, uint64_t pos, void *dst, size_t bytes) {
 +#ifdef NK_ISO_CHD
@@ -35,14 +172,20 @@ index 7d001c42..0a3b4961 100644
 +        while (done < bytes && pos < reader->file_size) {
 +            const uint64_t sector = pos / SECTOR_SIZE;
 +            const uint32_t within = (uint32_t)(pos % SECTOR_SIZE);
-+            const uint32_t hunk = (uint32_t)(sector / reader->chd_per_hunk);
-+            if (hunk != reader->chd_loaded) {
-+                if (chd_read(reader->chd, hunk, reader->chd_hunk) != CHDERR_NONE) return done;
-+                reader->chd_loaded = hunk;
-+            }
-+            size_t n = SECTOR_SIZE - within;
++            const uint8_t *data = chd_hunk(reader, (uint32_t)(sector / reader->chd_per_hunk));
++            if (!data) return done;
++            /* the rest of this hunk's sectors in one go */
++            size_t n = (size_t)(reader->chd_per_hunk - sector % reader->chd_per_hunk) * SECTOR_SIZE - within;
 +            if (n > bytes - done) n = bytes - done;
-+            memcpy(out + done, reader->chd_hunk + (sector % reader->chd_per_hunk) * reader->chd_unit + reader->chd_data + within, n);
++            if (n > reader->file_size - pos) n = (size_t)(reader->file_size - pos);
++            for (size_t got = 0; got < n;) {
++                const uint64_t s = (pos + got) / SECTOR_SIZE;
++                const uint32_t w = (uint32_t)((pos + got) % SECTOR_SIZE);
++                size_t m = SECTOR_SIZE - w;
++                if (m > n - got) m = n - got;
++                memcpy(out + done + got, data + (s % reader->chd_per_hunk) * reader->chd_unit + reader->chd_data + w, m);
++                got += m;
++            }
 +            done += n;
 +            pos += n;
 +        }
@@ -76,16 +219,67 @@ index 7d001c42..0a3b4961 100644
 +    }
 +    reader->chd_unit = h->unitbytes;
 +    reader->chd_per_hunk = h->hunkbytes / h->unitbytes;
-+    reader->chd_hunk = (uint8_t *)malloc(h->hunkbytes);
-+    reader->chd_loaded = UINT32_MAX;
-+    return reader->chd_hunk != NULL && reader->chd_per_hunk > 0;
++    reader->chd_hunks = h->totalhunks;
++    if (reader->chd_per_hunk == 0) return 0;
++    ChdCache *c = &reader->cache;
++    for (uint32_t i = 0; i < CHD_SLOTS; i++)
++        if (!(c->slot[i].data = (uint8_t *)malloc(h->hunkbytes))) return 0;
++    c->hunks = reader->chd_hunks;
++    if (!(c->where = (int16_t *)malloc((size_t)c->hunks * sizeof *c->where))) return 0;
++    memset(c->where, 0xff, (size_t)c->hunks * sizeof *c->where);
++    c->held = UINT32_MAX;
++    pthread_mutex_init(&c->m, NULL);
++    pthread_cond_init(&c->to_decoder, NULL);
++    pthread_cond_init(&c->to_reader, NULL);
++    c->file[0] = reader->chd;
++    for (unsigned k = 0; k < CHD_DECODERS; k++) {
++        if (k > 0 && chd_open(path, CHD_OPEN_READ, NULL, &c->file[k]) != CHDERR_NONE) {
++            fprintf(stderr, "iso: the CHD could not be opened again for decoder %u: the disc is not opened\n", k);
++            return 0;
++        }
++        ChdDecoderArg *arg = (ChdDecoderArg *)malloc(sizeof *arg);
++        if (!arg) return 0;
++        arg->r = reader;
++        arg->k = k;
++        const int err = pthread_create(&c->thread[k], NULL, chd_decoder, arg);
++        if (err != 0) {
++            free(arg);
++            fprintf(stderr, "iso: no thread for the CHD's decoder (error %d): the disc is not opened\n", err);
++            return 0;
++        }
++        (void)pthread_setname_np(c->thread[k], "chd");
++        c->started = k + 1u;
++    }
++    return 1;
++}
++
++/* the decoders stopped and the reader's CHD state freed */
++static void nk_iso_chd_close(NkIsoReader *reader) {
++    ChdCache *c = &reader->cache;
++    if (c->started) {
++        pthread_mutex_lock(&c->m);
++        c->quit = 1;
++        pthread_cond_broadcast(&c->to_decoder);
++        pthread_mutex_unlock(&c->m);
++        for (unsigned k = 0; k < c->started; k++) pthread_join(c->thread[k], NULL);
++        pthread_mutex_destroy(&c->m);
++        pthread_cond_destroy(&c->to_decoder);
++        pthread_cond_destroy(&c->to_reader);
++        c->started = 0;
++    }
++    for (unsigned k = 1; k < CHD_DECODERS; k++)
++        if (c->file[k]) chd_close(c->file[k]);
++    for (uint32_t i = 0; i < CHD_SLOTS; i++) free(c->slot[i].data);
++    free(c->where);
++    if (reader->chd) chd_close(reader->chd);
++    reader->chd = NULL;
 +}
 +#endif
 +
  const char *nk_iso_reader_volume_id(const NkIsoReader *reader) {
      return reader ? reader->volume_id : "";
  }
-@@ -121,6 +188,31 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
+@@ -121,6 +376,30 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
  
      FILE *f = nk_fopen_utf8(iso_path, "rb");
      if (!f) return NULL;
@@ -99,8 +293,7 @@ index 7d001c42..0a3b4961 100644
 +            if (!r || !nk_iso_chd_open(r, iso_path) ||
 +                nk_iso_reader_pread(r, (uint64_t)PVD_SECTOR * SECTOR_SIZE, pvd, SECTOR_SIZE) != SECTOR_SIZE ||
 +                pvd[0] != 0x01 || memcmp(&pvd[1], "CD001", 5) != 0) {
-+                if (r && r->chd) chd_close(r->chd);
-+                if (r) free(r->chd_hunk);
++                if (r) nk_iso_chd_close(r);
 +                free(r);
 +                return NULL;
 +            }
@@ -117,22 +310,45 @@ index 7d001c42..0a3b4961 100644
  
      if (nk_iso_fseek64(f, 0, SEEK_END) != 0) {
          fclose(f);
-@@ -188,6 +280,12 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
+@@ -188,6 +467,9 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
  
  void nk_iso_reader_close(NkIsoReader *reader) {
      if (!reader) return;
 +#ifdef NK_ISO_CHD
-+    if (reader->chd) {
-+        chd_close(reader->chd);
-+        free(reader->chd_hunk);
-+    }
++    if (reader->chd) nk_iso_chd_close(reader);
 +#endif
      if (reader->f) {
          fclose(reader->f);
          reader->f = NULL;
-@@ -196,7 +294,12 @@ void nk_iso_reader_close(NkIsoReader *reader) {
+@@ -195,8 +477,38 @@ void nk_iso_reader_close(NkIsoReader *reader) {
+     free(reader);
  }
  
++int nk_iso_reader_ready(NkIsoReader *reader, uint32_t lba, uint64_t offset, uint32_t bytes) {
++#ifdef NK_ISO_CHD
++    if (!reader || !reader->chd || bytes == 0) return 1;
++    const uint64_t pos = (uint64_t)lba * SECTOR_SIZE + offset;
++    if (pos >= reader->file_size) return 1;
++    const uint64_t last = (pos + bytes > reader->file_size ? reader->file_size : pos + bytes) - 1u;
++    const uint32_t lo = (uint32_t)(pos / SECTOR_SIZE / reader->chd_per_hunk);
++    uint32_t hi = (uint32_t)(last / SECTOR_SIZE / reader->chd_per_hunk) + 1u;
++    if (hi - lo > CHD_READY_MAX) hi = lo + CHD_READY_MAX;
++    ChdCache *c = &reader->cache;
++    pthread_mutex_lock(&c->m);
++    chd_ask_locked(c, lo, hi);
++    int ready = 1;
++    for (uint32_t h = lo; h < hi && ready; h++) {
++        const int k = chd_slot_of(c, h);
++        ready = k >= 0 && c->slot[k].state != CHD_DECODING && c->slot[k].state != CHD_EMPTY;
++    }
++    pthread_mutex_unlock(&c->m);
++    return ready;
++#else
++    (void)reader; (void)lba; (void)offset; (void)bytes;
++    return 1;
++#endif
++}
++
  int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void *dst, uint32_t bytes) {
 -    if (!reader || !reader->f || !dst) return -1;
 +    if (!reader || !dst) return -1;
@@ -144,7 +360,7 @@ index 7d001c42..0a3b4961 100644
      if (bytes == 0) return 0;
  
      uint64_t file_pos = ((uint64_t)lba * SECTOR_SIZE) + offset;
-@@ -209,11 +312,7 @@ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void
+@@ -209,11 +521,7 @@ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void
          bytes = (uint32_t)available;
      }
  
@@ -157,7 +373,7 @@ index 7d001c42..0a3b4961 100644
      return (int)got;
  }
  
-@@ -254,7 +353,7 @@ static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, ui
+@@ -254,7 +562,7 @@ static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, ui
  static bool nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
                                 const char *token, uint32_t *out_lba, uint32_t *out_size,
                                 bool *out_is_dir) {
@@ -166,7 +382,7 @@ index 7d001c42..0a3b4961 100644
  
      uint64_t offset = (uint64_t)dir_lba * SECTOR_SIZE;
      if (offset > reader->file_size || (uint64_t)dir_size > reader->file_size - offset) {
-@@ -264,8 +363,7 @@ static bool nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32_t d
+@@ -264,8 +572,7 @@ static bool nk_iso_find_in_dir(NkIsoReader *reader, uint32_t dir_lba, uint32_t d
      uint8_t *buf = (uint8_t *)malloc(dir_size);
      if (!buf) return false;
  
@@ -176,7 +392,7 @@ index 7d001c42..0a3b4961 100644
          free(buf);
          return false;
      }
-@@ -396,7 +494,7 @@ int nk_iso_reader_lookup(NkIsoReader *reader, const char *path, uint32_t *out_lb
+@@ -396,7 +703,7 @@ int nk_iso_reader_lookup(NkIsoReader *reader, const char *path, uint32_t *out_lb
  }
  
  int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index, NkIsoDirEntry *out_entry) {
@@ -185,7 +401,7 @@ index 7d001c42..0a3b4961 100644
  
      uint32_t dir_lba = reader->root_lba;
      uint32_t dir_size = reader->root_size;
-@@ -420,8 +518,7 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
+@@ -420,8 +727,7 @@ int nk_iso_reader_list(NkIsoReader *reader, const char *dir_path, uint32_t index
      uint8_t *buf = (uint8_t *)malloc(dir_size);
      if (!buf) return -1;
  
@@ -195,7 +411,7 @@ index 7d001c42..0a3b4961 100644
          free(buf);
          return -1;
      }
-@@ -2020,7 +2117,7 @@ NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, co
+@@ -2020,7 +2326,7 @@ NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, co
  }
  
  /* ------------------------------------------------------------------------- */

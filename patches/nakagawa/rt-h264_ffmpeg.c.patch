@@ -1,0 +1,662 @@
+diff --git a/src/rt/h264_ffmpeg.c b/src/rt/h264_ffmpeg.c
+index 69b0eca7..24bbd5eb 100644
+--- a/src/rt/h264_ffmpeg.c
++++ b/src/rt/h264_ffmpeg.c
+@@ -10,11 +10,14 @@
+  * closed.
+  *
+  * The backend receives complete access units from the common PSMF producer. submit_au() queues
+- * one validated Annex-B unit with its normalized timestamp; frame() decodes until one picture
+- * comes out and converts it into the target: a guest video buffer in a PSP pixel format, a host
+- * RGBA8888 buffer, or host 4:2:0 planes holding the decoded samples unconverted.  Colour
+- * conversion is the PSP's own (sr_h264_psp_rgb).  eos != 0 drains the decoder after all
+- * submitted units.
++ * one validated Annex-B unit with its normalized timestamp. Each decoder has a thread of its own
++ * that decodes the queued units ahead, into a ring of FF_PICS pictures, so the game's thread does
++ * not decode. frame() takes the next decoded picture (waiting only while the thread is still
++ * decoding units already queued) and converts it into the target: a guest video buffer in a PSP
++ * pixel format, a host RGBA8888 buffer, or host 4:2:0 planes holding the decoded samples
++ * unconverted. It answers as a decode on the caller's thread would: a picture, 0 when the
++ * decoder needs more input or is drained, -1 on a failure. Colour conversion is the PSP's own
++ * (sr_h264_psp_rgb). eos != 0 drains the decoder after all submitted units.
+  * A picture that was decoded but could not be written is reported as -1 without poisoning the
+  * decoder; only decoder-level failures mark the instance failed.
+  */
+@@ -25,6 +28,7 @@
+ #include "sr_h264.h"
+ #include "h264_ffmpeg_sub/nk_h264_api.h"
+ #include <limits.h>
++#include <pthread.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -34,6 +38,7 @@
+ #define FF_MAX_ES_BYTES   (64u * 1024u * 1024u)
+ #define FF_MAX_UNITS      (1u << 20)
+ #define FF_MOVIE_ROWS     272   /* PSP movie buffers are 272 rows tall */
++#define FF_PICS           4     /* pictures decoded ahead */
+ 
+ typedef struct {
+     uint32_t off;        /* byte offset of the unit in es[] */
+@@ -42,20 +47,49 @@ typedef struct {
+     int has_pts;
+ } FfUnit;
+ 
++/* A decoded picture kept: its planes copied out of the decoder (one allocation), pic pointing at them; and the picture in
++ * the guest pixel format the caller asked for last (packed_mode, -1 none), its rows packed_row_bytes apart. */
+ typedef struct {
+-    int used;
++    uint8_t *buf;
++    size_t cap;
++    NkH264Picture pic;
++    uint8_t *packed;
++    size_t packed_cap, packed_row_bytes;
++    int packed_mode;
++} FfPic;
++
++typedef struct {
++    NkH264Decoder *dec;  /* the decode thread's alone while it runs */
++    pthread_t thread;
++    int thread_on;
++    pthread_mutex_t m;   /* everything below but the decode thread's own */
++    pthread_cond_t to_thread;   /* input, a free picture, eos, quit */
++    pthread_cond_t to_caller;   /* a picture, input wanted, drained, failed */
++    int quit;
+     int failed;
++    int eos_wanted;      /* frame(eos) called: the decoder is drained after the last unit */
+     int drain_sent;      /* NULL packet sent: the decoder is draining its delayed pictures */
+-    NkH264Decoder *dec;
++    int idle;            /* the decoder gave no picture and every queued unit is in it */
++    int eof;             /* drained: no picture comes again */
++    int want_mode;       /* the guest pixel format frame() asked for last (-1: none yet) */
+     /* The common PSMF producer supplies complete access units to the backend. */
+     uint8_t *es;
+     uint32_t es_len, es_cap;
+     FfUnit *unit;
+     uint32_t n_unit, cap_unit;
+-    uint32_t next_send;  /* first unit not yet given to the decoder */
++    uint32_t next_send;  /* first unit not yet taken by the decode thread */
++    FfPic pic[FF_PICS];  /* decoded pictures, the oldest at pic_head */
++    uint32_t pic_head, pic_count;
++    /* the decode thread's own: the unit it is giving the decoder */
++    uint8_t *au;
++    uint32_t au_cap, au_len;
++    int64_t au_pts;
++    int au_has_pts;
++    int au_held;
++    uint32_t au_index;
+ } FfDec;
+ 
+-static FfDec s_ff[FF_MAX_DECODERS];
++static FfDec *s_ff[FF_MAX_DECODERS];   /* each on the heap: a decoder let go is closed on its own thread (ff_let_go) */
+ 
+ static int ff_log(void) {
+     static int on = -1;
+@@ -64,8 +98,8 @@ static int ff_log(void) {
+ }
+ 
+ static FfDec *ff_get(int id) {
+-    if (id < 0 || id >= FF_MAX_DECODERS || !s_ff[id].used) return NULL;
+-    return &s_ff[id];
++    if (id < 0 || id >= FF_MAX_DECODERS) return NULL;
++    return s_ff[id];
+ }
+ 
+ /* ---- growable storage ------------------------------------------------------------------- */
+@@ -123,39 +157,46 @@ static void ff_es_compact(FfDec *d) {
+     d->next_send -= done;
+ }
+ 
+-/* ---- vendored decoder ----------------------------------------------------- */
+-
+-static void ff_close(FfDec *d) {
+-    nk_h264_close(d->dec);
+-    free(d->es);
+-    free(d->unit);
+-    memset(d, 0, sizeof(*d));
+-}
+-
+-static int ff_open(FfDec *d) {
+-    d->dec = nk_h264_open(ff_log());
+-    if (!d->dec) {
+-        fprintf(stderr, "h264-ffmpeg: could not open the vendored H.264 decoder\n");
+-        return 0;
++/* ---- a decoded picture kept ------------------------------------------------------------- */
++
++/* The picture's planes copied (the decoder's are good only until its next receive). A layout the
++ * runtime does not convert is kept without planes: frame() then reports it as it did undecoded. */
++static int ff_pic_keep(FfPic *k, const NkH264Picture *f) {
++    k->packed_mode = -1;
++    k->pic = *f;
++    k->pic.data[0] = k->pic.data[1] = k->pic.data[2] = NULL;
++    if (f->width <= 0 || f->height <= 0 ||
++        (f->format != NK_H264_FMT_YUV420P && f->format != NK_H264_FMT_NV12)) return 1;
++    const size_t w = (size_t)f->width, h = (size_t)f->height, cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
++    const size_t need = w * h + 2u * cw * ch;
++    if (need > k->cap) {
++        uint8_t *p = (uint8_t *)realloc(k->buf, need);
++        if (!p) return 0;
++        k->buf = p;
++        k->cap = need;
++    }
++    uint8_t *y = k->buf, *c = k->buf + w * h;
++    for (size_t r = 0; r < h; r++) memcpy(y + r * w, f->data[0] + r * (size_t)f->linesize[0], w);
++    k->pic.data[0] = y;
++    k->pic.linesize[0] = (int)w;
++    if (f->format == NK_H264_FMT_NV12) {
++        for (size_t r = 0; r < ch; r++) memcpy(c + r * 2u * cw, f->data[1] + r * (size_t)f->linesize[1], 2u * cw);
++        k->pic.data[1] = c;
++        k->pic.linesize[1] = (int)(2u * cw);
++    } else {
++        uint8_t *v = c + cw * ch;
++        for (size_t r = 0; r < ch; r++) {
++            memcpy(c + r * cw, f->data[1] + r * (size_t)f->linesize[1], cw);
++            memcpy(v + r * cw, f->data[2] + r * (size_t)f->linesize[2], cw);
++        }
++        k->pic.data[1] = c;
++        k->pic.data[2] = v;
++        k->pic.linesize[1] = k->pic.linesize[2] = (int)cw;
+     }
+     return 1;
+ }
+ 
+-/* Give the next submitted access unit to the decoder. 1 = sent, 0 = decoder full (receive first),
+- * -1 = decoder failure. A unit the decoder rejects as invalid data is consumed and logged: the
+- * stream continues, as on hardware, but nothing is reported as decoded for it. */
+-static int ff_send_next(FfDec *d) {
+-    FfUnit *u = &d->unit[d->next_send];
+-    if (u->off > d->es_len || u->len > d->es_len - u->off || u->len == 0) return -1;
+-    int r = nk_h264_send(d->dec, d->es + u->off, u->len, u->pts, u->has_pts);
+-    if (r == NK_H264_AGAIN) return 0;
+-    if (r == NK_H264_ERROR) return -1;
+-    if (r == NK_H264_INVALID_DATA && ff_log())
+-        fprintf(stderr, "h264-ffmpeg: unit %u rejected as invalid data\n", d->next_send);
+-    d->next_send++;
+-    ff_es_compact(d);
+-    return 1;
+-}
++/* ---- the PSP's colours ---------------------------------------------------------------------- */
+ 
+ /* Chroma access for the 4:2:0 layouts libavcodec produces for PSP movies. */
+ typedef struct {
+@@ -174,7 +215,7 @@ static int ff_planes(const NkH264Picture *f, FfPlanes *pl) {
+             pl->native = SR_H264_PIXEL_NATIVE_YUV420P;
+             break;
+         case NK_H264_FMT_NV12:
+-            pl->y = f->data[0]; pl->u = f->data[1]; pl->v = f->data[1] + 1;
++            pl->y = f->data[0]; pl->u = f->data[1]; pl->v = f->data[1] ? f->data[1] + 1 : NULL;
+             pl->y_stride = f->linesize[0]; pl->u_stride = pl->v_stride = f->linesize[1];
+             pl->interleaved = 1;
+             pl->native = SR_H264_PIXEL_NATIVE_NV12;
+@@ -198,11 +239,25 @@ static void ff_chroma(const FfPlanes *pl, int cx, int cy, uint8_t *cb, uint8_t *
+ 
+ /* The samples are converted whatever range the stream signals: sceMpegAvcCsc receives only the
+  * YCbCr buffer, so the PSP's conversion cannot depend on it, and the same matrix reproduced
+- * sceMpegAvcDecode's RGBA output exactly (PSP-MPEG-001). */
+-static void ff_pixel(const FfPlanes *pl, int x, int y, uint8_t *r, uint8_t *g, uint8_t *b) {
+-    uint8_t cb, cr;
+-    ff_chroma(pl, x >> 1, y >> 1, &cb, &cr);
+-    sr_h264_psp_rgb(pl->y[(size_t)y * (size_t)pl->y_stride + (size_t)x], cb, cr, r, g, b);
++ * sceMpegAvcDecode's RGBA output exactly (PSP-MPEG-001).
++ * Row y's first w pixels into r, g, b: sr_h264_psp_rgb's arithmetic, each chroma sample's terms
++ * worked out once for the two pixels that share it in the row. */
++static void ff_rgb_row(const FfPlanes *pl, int y, int w, uint8_t *r, uint8_t *g, uint8_t *b) {
++    const uint8_t *yr = pl->y + (size_t)y * (size_t)pl->y_stride;
++    const uint8_t *ur = pl->u + (size_t)(y >> 1) * (size_t)pl->u_stride;
++    const uint8_t *vr = pl->v + (size_t)(y >> 1) * (size_t)pl->v_stride;
++    const size_t step = pl->interleaved ? 2u : 1u;
++    for (int x = 0; x < w; x += 2) {
++        const int du = ur[(size_t)(x >> 1) * step] - 128, dv = vr[(size_t)(x >> 1) * step] - 128;
++        const int rv = 204 * dv + 64, gv = -50 * du - 104 * dv + 64, bv = 258 * du + 64;
++        const int n = w - x < 2 ? w - x : 2;
++        for (int k = 0; k < n; k++) {
++            const int l = yr[x + k], c = 149 * ((l < 16 ? 16 : l) - 16);
++            r[x + k] = sr_h264_psp_clamp8((c + rv) >> 7);
++            g[x + k] = sr_h264_psp_clamp8((c + gv) >> 7);
++            b[x + k] = sr_h264_psp_clamp8((c + bv) >> 7);
++        }
++    }
+ }
+ 
+ static SrH264PixelFormat ff_guest_format(int mode) {
+@@ -215,13 +270,208 @@ static SrH264PixelFormat ff_guest_format(int mode) {
+     }
+ }
+ 
++/* Row r, g, b (w pixels) in a guest pixel format into out. */
++static void ff_pack_row(int mode, int w, const uint8_t *r, const uint8_t *g, const uint8_t *b, uint8_t *out) {
++    uint16_t *out16 = (uint16_t *)out;
++    switch (mode) {
++        case 0:
++            for (int x = 0; x < w; x++) out16[x] = (uint16_t)((r[x] >> 3) | ((g[x] >> 2) << 5) | ((b[x] >> 3) << 11));
++            break;
++        case 1:
++            for (int x = 0; x < w; x++)
++                out16[x] = (uint16_t)((r[x] >> 3) | ((g[x] >> 3) << 5) | ((b[x] >> 3) << 10) | 0x8000);
++            break;
++        case 2:
++            for (int x = 0; x < w; x++)
++                out16[x] = (uint16_t)((r[x] >> 4) | ((g[x] >> 4) << 4) | ((b[x] >> 4) << 8) | 0xF000);
++            break;
++        default:   /* 8888: alpha 0, as the PSP writes it (PSP-MPEG-001) */
++            for (int x = 0; x < w; x++) {
++                out[(size_t)x * 4u + 0] = r[x];
++                out[(size_t)x * 4u + 1] = g[x];
++                out[(size_t)x * 4u + 2] = b[x];
++                out[(size_t)x * 4u + 3] = 0x00;
++            }
++            break;
++    }
++}
++
++/* The kept picture's rows (at most FF_MOVIE_ROWS) converted into guest pixel format mode, on the decode thread. Without memory
++ * for it the picture stays unconverted: frame() converts it then. */
++static void ff_pic_pack(FfPic *k, int mode) {
++    FfPlanes pl;
++    if (mode < 0 || mode > 3 || k->pic.width <= 0 || k->pic.height <= 0 || !ff_planes(&k->pic, &pl)) return;
++    const int w = k->pic.width, h = k->pic.height < FF_MOVIE_ROWS ? k->pic.height : FF_MOVIE_ROWS;
++    const size_t row_bytes = (size_t)w * (mode == 3 ? 4u : 2u), need = row_bytes * (size_t)h + 3u * (size_t)w;
++    if (need > k->packed_cap) {
++        uint8_t *p = (uint8_t *)realloc(k->packed, need);
++        if (!p) return;
++        k->packed = p;
++        k->packed_cap = need;
++    }
++    uint8_t *r = k->packed + row_bytes * (size_t)h, *g = r + w, *b = g + w;
++    for (int y = 0; y < h; y++) {
++        ff_rgb_row(&pl, y, w, r, g, b);
++        ff_pack_row(mode, w, r, g, b, k->packed + row_bytes * (size_t)y);
++    }
++    k->packed_row_bytes = row_bytes;
++    k->packed_mode = mode;
++}
++
++/* ---- the decode thread ------------------------------------------------------------------ */
++
++static int ff_has_input(const FfDec *d) {
++    return d->au_held || d->next_send < d->n_unit || (d->eos_wanted && !d->drain_sent);
++}
++
++static void ff_thread_fail(FfDec *d, const char *why) {
++    pthread_mutex_lock(&d->m);
++    if (why) fprintf(stderr, "h264-ffmpeg: %s\n", why);
++    d->failed = 1;
++    pthread_cond_broadcast(&d->to_caller);
++    pthread_mutex_unlock(&d->m);
++}
++
++/* Decode while units are queued and a picture is free: each picture out of the decoder into the
++ * ring; when it wants input, the next unit (copied out under the lock: the caller's thread may
++ * grow the queue meanwhile), or the drain once frame(eos) asked for it; otherwise idle. */
++static void *ff_thread(void *arg) {
++    FfDec *d = (FfDec *)arg;
++    for (;;) {
++        pthread_mutex_lock(&d->m);
++        while (!d->quit && (d->failed || d->eof || d->pic_count == FF_PICS || (d->idle && !ff_has_input(d))))
++            pthread_cond_wait(&d->to_thread, &d->m);
++        if (d->quit) {
++            pthread_mutex_unlock(&d->m);
++            return NULL;
++        }
++        d->idle = 0;
++        /* the free picture after the newest: the caller only ever frees the oldest, so it stays this one */
++        FfPic *slot = &d->pic[(d->pic_head + d->pic_count) % FF_PICS];
++        const int mode = d->want_mode;
++        pthread_mutex_unlock(&d->m);
++
++        NkH264Picture pic;
++        int r = nk_h264_receive(d->dec, &pic);
++        if (r == NK_H264_OK) {
++            if (!ff_pic_keep(slot, &pic)) { ff_thread_fail(d, "no memory for a decoded picture"); continue; }
++            ff_pic_pack(slot, mode);
++            pthread_mutex_lock(&d->m);
++            d->pic_count++;
++            pthread_cond_broadcast(&d->to_caller);
++            pthread_mutex_unlock(&d->m);
++            continue;
++        }
++        if (r == NK_H264_EOF) {
++            pthread_mutex_lock(&d->m);
++            d->eof = 1;
++            pthread_cond_broadcast(&d->to_caller);
++            pthread_mutex_unlock(&d->m);
++            continue;
++        }
++        if (r != NK_H264_AGAIN) { ff_thread_fail(d, NULL); continue; }
++
++        if (!d->au_held) {
++            pthread_mutex_lock(&d->m);
++            if (d->next_send < d->n_unit) {
++                FfUnit *u = &d->unit[d->next_send];
++                if (u->off > d->es_len || u->len > d->es_len - u->off || u->len == 0 ||
++                    !ff_grow(&d->au, &d->au_cap, u->len, FF_MAX_ES_BYTES)) {
++                    pthread_mutex_unlock(&d->m);
++                    ff_thread_fail(d, NULL);
++                    continue;
++                }
++                memcpy(d->au, d->es + u->off, u->len);
++                d->au_len = u->len;
++                d->au_pts = u->pts;
++                d->au_has_pts = u->has_pts;
++                d->au_index = d->next_send;
++                d->au_held = 1;
++                d->next_send++;
++                ff_es_compact(d);
++                pthread_mutex_unlock(&d->m);
++            } else if (d->eos_wanted && !d->drain_sent) {
++                d->drain_sent = 1;
++                pthread_mutex_unlock(&d->m);
++                if (nk_h264_send_eos(d->dec) < 0) ff_thread_fail(d, NULL);
++                continue;
++            } else {
++                d->idle = 1;
++                pthread_cond_broadcast(&d->to_caller);
++                pthread_mutex_unlock(&d->m);
++                continue;
++            }
++        }
++        int s = nk_h264_send(d->dec, d->au, d->au_len, d->au_pts, d->au_has_pts);
++        if (s == NK_H264_AGAIN) {   /* it gave no picture and takes no input */
++            ff_thread_fail(d, "the decoder takes no input and gives no picture");
++            continue;
++        }
++        if (s == NK_H264_ERROR) { ff_thread_fail(d, NULL); continue; }
++        /* a unit the decoder rejects as invalid data is consumed and logged: the stream continues, as on hardware, but
++         * nothing is reported as decoded for it */
++        if (s == NK_H264_INVALID_DATA && ff_log())
++            fprintf(stderr, "h264-ffmpeg: unit %u rejected as invalid data\n", d->au_index);
++        pthread_mutex_lock(&d->m);
++        d->au_held = 0;
++        pthread_mutex_unlock(&d->m);
++    }
++}
++
++/* ---- vendored decoder ----------------------------------------------------- */
++
++static void ff_close(FfDec *d) {
++    if (d->thread_on) {
++        pthread_mutex_lock(&d->m);
++        d->quit = 1;
++        pthread_cond_broadcast(&d->to_thread);
++        pthread_mutex_unlock(&d->m);
++        pthread_join(d->thread, NULL);
++        pthread_cond_destroy(&d->to_thread);
++        pthread_cond_destroy(&d->to_caller);
++        pthread_mutex_destroy(&d->m);
++    }
++    nk_h264_close(d->dec);
++    free(d->es);
++    free(d->unit);
++    free(d->au);
++    for (int i = 0; i < FF_PICS; i++) {
++        free(d->pic[i].buf);
++        free(d->pic[i].packed);
++    }
++    memset(d, 0, sizeof(*d));
++}
++
++static int ff_open(FfDec *d) {
++    d->want_mode = -1;
++    d->dec = nk_h264_open(ff_log());
++    if (!d->dec) {
++        fprintf(stderr, "h264-ffmpeg: could not open the vendored H.264 decoder\n");
++        return 0;
++    }
++    pthread_mutex_init(&d->m, NULL);
++    pthread_cond_init(&d->to_thread, NULL);
++    pthread_cond_init(&d->to_caller, NULL);
++    if (pthread_create(&d->thread, NULL, ff_thread, d) != 0) {
++        fprintf(stderr, "h264-ffmpeg: no decode thread: the decoder is not opened\n");
++        pthread_cond_destroy(&d->to_thread);
++        pthread_cond_destroy(&d->to_caller);
++        pthread_mutex_destroy(&d->m);
++        return 0;
++    }
++    pthread_setname_np(d->thread, "h264");
++    d->thread_on = 1;
++    return 1;
++}
++
+ /* Write the picture into a guest video buffer (stride frame_width pixels). Every destination
+  * row is checked before the first write, so a refused conversion leaves guest memory intact.
+  * Each row is converted in a host scratch row and written with sr_guest_copy_out(), so the
+  * buffer may sit behind a swizzled VRAM mirror view (#1049); the write helper translates the
+  * row piece by piece and prepares and commits the VRAM span of every piece it writes. */
+-static int ff_to_guest(const NkH264Picture *f, const FfPlanes *pl, const SrH264FrameTarget *t,
++static int ff_to_guest(const FfPic *k, const FfPlanes *pl, const SrH264FrameTarget *t,
+                        SrH264FrameInfo *info) {
++    const NkH264Picture *f = &k->pic;
+     int w = f->width < t->frame_width ? f->width : t->frame_width;
+     int h = f->height < FF_MOVIE_ROWS ? f->height : FF_MOVIE_ROWS;
+     if (w <= 0 || h <= 0) return 0;
+@@ -236,30 +486,22 @@ static int ff_to_guest(const NkH264Picture *f, const FfPlanes *pl, const SrH264F
+         if (addr + row_bytes > UINT64_C(0x100000000) ||
+             !sr_guest_span_writable_any_view((uint32_t)addr, (uint32_t)row_bytes)) return 0;
+     }
+-    uint8_t *row = (uint8_t *)malloc((size_t)row_bytes);
+-    if (!row) return 0;
+-    for (int y = 0; y < h; y++) {
+-        for (int x = 0; x < w; x++) {
+-            uint8_t r, g, b;
+-            ff_pixel(pl, x, y, &r, &g, &b);
+-            uint16_t px16;
+-            switch (t->pixel_mode) {
+-                case 0: px16 = (uint16_t)((r >> 3) | ((g >> 2) << 5) | ((b >> 3) << 11)); break;
+-                case 1: px16 = (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | 0x8000); break;
+-                case 2: px16 = (uint16_t)((r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8) | 0xF000); break;
+-                default:   /* 8888: alpha 0, as the PSP writes it (PSP-MPEG-001) */
+-                    row[(size_t)x * 4u + 0] = r;
+-                    row[(size_t)x * 4u + 1] = g;
+-                    row[(size_t)x * 4u + 2] = b;
+-                    row[(size_t)x * 4u + 3] = 0x00;
+-                    continue;
+-            }
+-            memcpy(row + (size_t)x * 2u, &px16, sizeof px16);
++    if (k->packed_mode == t->pixel_mode) {   /* converted on the decode thread */
++        for (int y = 0; y < h; y++)
++            sr_guest_copy_out(t->guest_buffer + (uint32_t)((uint64_t)(uint32_t)y * pitch),
++                              k->packed + k->packed_row_bytes * (size_t)y, (uint32_t)row_bytes);
++    } else {
++        uint8_t *row = (uint8_t *)malloc((size_t)row_bytes + 3u * (size_t)w);
++        if (!row) return 0;
++        uint8_t *r = row + row_bytes, *g = r + w, *b = g + w;
++        for (int y = 0; y < h; y++) {
++            ff_rgb_row(pl, y, w, r, g, b);
++            ff_pack_row(t->pixel_mode, w, r, g, b, row);
++            sr_guest_copy_out(t->guest_buffer + (uint32_t)((uint64_t)(uint32_t)y * pitch),
++                              row, (uint32_t)row_bytes);
+         }
+-        sr_guest_copy_out(t->guest_buffer + (uint32_t)((uint64_t)(uint32_t)y * pitch),
+-                          row, (uint32_t)row_bytes);
++        free(row);
+     }
+-    free(row);
+     if (info) {
+         info->width = w;
+         info->height = h;
+@@ -277,13 +519,20 @@ static int ff_to_host(const NkH264Picture *f, const FfPlanes *pl, const SrH264Fr
+      * caller sized (sceMpegAvcInitYCbCr geometry) delivers only the rows that fit. */
+     if (h > t->host_height) h = t->host_height;
+     if (w <= 0 || h <= 0) return 0;
++    uint8_t *rgb = (uint8_t *)malloc(3u * (size_t)w);
++    if (!rgb) return 0;
++    uint8_t *r = rgb, *g = r + w, *b = g + w;
+     for (int y = 0; y < h; y++) {
+         uint8_t *row = t->host_buffer + (size_t)y * (size_t)t->host_stride;
++        ff_rgb_row(pl, y, w, r, g, b);
+         for (int x = 0; x < w; x++) {
+-            ff_pixel(pl, x, y, &row[x * 4 + 0], &row[x * 4 + 1], &row[x * 4 + 2]);
++            row[x * 4 + 0] = r[x];
++            row[x * 4 + 1] = g[x];
++            row[x * 4 + 2] = b[x];
+             row[x * 4 + 3] = 0xFF;
+         }
+     }
++    free(rgb);
+     if (info) {
+         info->width = w;
+         info->height = h;
+@@ -317,13 +566,14 @@ static int ff_to_host_yuv(const NkH264Picture *f, const FfPlanes *pl, const SrH2
+ }
+ 
+ /* Deliver a decoded picture. 1 = written, 2 = decoded but not writable. */
+-static int ff_deliver(const NkH264Picture *pic, const SrH264FrameTarget *t, SrH264FrameInfo *info) {
++static int ff_deliver(const FfPic *k, const SrH264FrameTarget *t, SrH264FrameInfo *info) {
++    const NkH264Picture *pic = &k->pic;
+     FfPlanes pl;
+     int ok = 0;
+     if (pic->width > 0 && pic->height > 0 && ff_planes(pic, &pl)) {
+         ok = t->kind == SR_H264_TARGET_HOST ? ff_to_host(pic, &pl, t, info)
+              : t->kind == SR_H264_TARGET_HOST_YUV ? ff_to_host_yuv(pic, &pl, t, info)
+-                                                  : ff_to_guest(pic, &pl, t, info);
++                                                  : ff_to_guest(k, &pl, t, info);
+         if (ok && info) {
+             info->native_format = pl.native;
+             /* The decoder reports the decoded frame PTS (the source PTS of the access unit it
+@@ -338,38 +588,73 @@ static int ff_deliver(const NkH264Picture *pic, const SrH264FrameTarget *t, SrH2
+     return ok ? 1 : 2;
+ }
+ 
++/* The next decoded picture into t: 1, 0 when the decoder needs more input or is drained, -1 on a
++ * failure. Waits while the decode thread is still working on units already queued. */
+ static int ff_pull(FfDec *d, int eos, const SrH264FrameTarget *t, SrH264FrameInfo *info) {
+-    if (d->failed || !d->dec) return -1;
+-    for (int guard = 0; guard < 4096; guard++) {
+-        NkH264Picture pic;
+-        int r = nk_h264_receive(d->dec, &pic);
+-        if (r == NK_H264_OK) return ff_deliver(&pic, t, info) == 1 ? 1 : -1;
+-        if (r != NK_H264_AGAIN && r != NK_H264_EOF) { d->failed = 1; return -1; }
+-        if (r == NK_H264_EOF) return 0;                /* fully drained */
+-        if (d->next_send < d->n_unit) {
+-            int s = ff_send_next(d);
+-            if (s < 0) { d->failed = 1; return -1; }
+-            if (s == 0) return 0;                      /* full and nothing to receive */
+-        } else if (eos && !d->drain_sent) {
+-            d->drain_sent = 1;
+-            if (nk_h264_send_eos(d->dec) < 0) { d->failed = 1; return -1; }
+-        } else {
+-            return 0;                                  /* waiting for more input */
+-        }
++    pthread_mutex_lock(&d->m);
++    if (t->kind == SR_H264_TARGET_GUEST) d->want_mode = t->pixel_mode;
++    if (eos && !d->eos_wanted) {
++        d->eos_wanted = 1;
++        pthread_cond_broadcast(&d->to_thread);
++    }
++    for (;;) {
++        if (d->pic_count) break;
++        if (d->failed) { pthread_mutex_unlock(&d->m); return -1; }
++        if (d->eof || (d->idle && !ff_has_input(d))) { pthread_mutex_unlock(&d->m); return 0; }
++        pthread_cond_wait(&d->to_caller, &d->m);
+     }
+-    return 0;
++    const FfPic *k = &d->pic[d->pic_head];
++    pthread_mutex_unlock(&d->m);
++    const int r = ff_deliver(k, t, info) == 1 ? 1 : -1;
++    pthread_mutex_lock(&d->m);
++    d->pic_head = (d->pic_head + 1u) % FF_PICS;
++    d->pic_count--;
++    pthread_cond_broadcast(&d->to_thread);
++    pthread_mutex_unlock(&d->m);
++    return r;
+ }
+ 
+ /* ---- seam entry points ------------------------------------------------------------------ */
+ 
++static void *ff_close_thread(void *arg) {
++    ff_close((FfDec *)arg);
++    free(arg);
++    return NULL;
++}
++
++/* a decoder no longer used, closed on a thread of its own: its decode thread may be in the middle of a picture, and its
++ * join and frees are no work for the game's thread */
++static void ff_let_go(FfDec *d) {
++    pthread_t t;
++    const int err = pthread_create(&t, NULL, ff_close_thread, d);
++    if (err == 0) {
++        pthread_detach(t);
++        return;
++    }
++    fprintf(stderr, "h264-ffmpeg: no thread to close a decoder (error %d): closed on the caller's\n", err);
++    ff_close(d);
++    free(d);
++}
++
++static FfDec *ff_new(void) {
++    FfDec *d = (FfDec *)calloc(1, sizeof *d);
++    if (!d) {
++        fprintf(stderr, "h264-ffmpeg: no memory for a decoder\n");
++        return NULL;
++    }
++    if (!ff_open(d)) {
++        ff_close(d);
++        free(d);
++        return NULL;
++    }
++    return d;
++}
++
+ static int ff_create(void) {
+     if (getenv("SR_NOH264")) return -1;
+     for (int i = 0; i < FF_MAX_DECODERS; i++) {
+-        if (s_ff[i].used) continue;
+-        FfDec *d = &s_ff[i];
+-        memset(d, 0, sizeof(*d));
+-        d->used = 1;
+-        if (!ff_open(d)) { ff_close(d); return -1; }
++        if (s_ff[i]) continue;
++        if (!(s_ff[i] = ff_new())) return -1;
+         if (ff_log()) fprintf(stderr, "h264-ffmpeg: decoder %d open (%s)\n", i, nk_h264_ident());
+         return i;
+     }
+@@ -378,31 +663,37 @@ static int ff_create(void) {
+ 
+ static void ff_destroy(int id) {
+     FfDec *d = ff_get(id);
+-    if (d) ff_close(d);
++    if (!d) return;
++    s_ff[id] = NULL;
++    ff_let_go(d);
+ }
+ 
+ static int ff_reset(int id) {
+     FfDec *d = ff_get(id);
+     if (!d) return -1;
+-    ff_close(d);
+-    d->used = 1;
+-    if (!ff_open(d)) { ff_close(d); return -1; }
+-    return 0;
++    s_ff[id] = ff_new();
++    ff_let_go(d);
++    return s_ff[id] ? 0 : -1;
+ }
+ 
+ static int ff_submit_au(int id, const SrH264AccessUnit *au) {
+     FfDec *d = ff_get(id);
+-    if (!d || !au || !au->data || !au->size ||
+-        (au->has_pts != 0 && au->has_pts != 1) || d->failed || d->drain_sent) return -1;
++    if (!d || !au || !au->data || !au->size || (au->has_pts != 0 && au->has_pts != 1)) return -1;
+     int start_code = (au->size >= 3 && au->data[0] == 0 && au->data[1] == 0 && au->data[2] == 1) ||
+                      (au->size >= 4 && au->data[0] == 0 && au->data[1] == 0 &&
+                       au->data[2] == 0 && au->data[3] == 1);
+-    if (!start_code || (au->has_pts && !sr_h264_pts_in_range(au->pts))) {
+-        d->failed = 1;
+-        return -1;
++    pthread_mutex_lock(&d->m);
++    int r = -1;
++    if (!d->failed && !d->eos_wanted) {
++        if (!start_code || (au->has_pts && !sr_h264_pts_in_range(au->pts)) || !ff_append_au(d, au)) {
++            d->failed = 1;
++        } else {
++            pthread_cond_broadcast(&d->to_thread);
++            r = 0;
++        }
+     }
+-    if (!ff_append_au(d, au)) { d->failed = 1; return -1; }
+-    return 0;
++    pthread_mutex_unlock(&d->m);
++    return r;
+ }
+ 
+ static int ff_frame(int id, int eos, const SrH264FrameTarget *t, SrH264FrameInfo *info) {

@@ -1,0 +1,14 @@
+diff --git a/src/rt/iso.h b/src/rt/iso.h
+index 15f9f692..9959982d 100644
+--- a/src/rt/iso.h
++++ b/src/rt/iso.h
+@@ -19,6 +19,9 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size);
+ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size);
+ /* Read bytes from (lba*2048 + offset). Returns bytes read. */
+ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes);
++/* 1 when iso_read of these bytes would find them at hand; 0 while the image's decoders still work on them (asked for
++ * by this call), so a guest thread can wait for them without holding the game's other threads (io_disc_wait) */
++int iso_ready(uint32_t lba, uint32_t offset, uint32_t bytes);
+ 
+ /* Return the first physical LBA for an iso_lookup token (multi-extent tokens are opaque). */
+ uint32_t iso_physical_lba(uint32_t lba_or_token);

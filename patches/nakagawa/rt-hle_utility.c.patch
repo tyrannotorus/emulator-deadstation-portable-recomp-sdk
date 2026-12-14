@@ -1,8 +1,144 @@
 diff --git a/src/rt/hle_utility.c b/src/rt/hle_utility.c
-index c4c53af9..bf6daaf8 100644
+index c4c53af9..7ed5b9ff 100644
 --- a/src/rt/hle_utility.c
 +++ b/src/rt/hle_utility.c
-@@ -555,6 +555,18 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
+@@ -11,6 +11,7 @@
+  * (#307). */
+ 
+ #include "hle_internal.h"
++#include <pthread.h>
+ 
+ static uint32_t h_GetSystemParamInt(CpuState *s) {
+     uint32_t id = A0, out = A1;
+@@ -276,6 +277,87 @@ static uint32_t h_UtilityUnloadUsbModule(CpuState *s) { return utility_usb_modul
+ /* sceUtilitySavedata: real persistence on a virtual memory stick (src/rt/savedata.c). */
+ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
+ uint32_t sr_savedata_prepare_utility(unsigned kind);
++uint32_t sr_savedata_refused(uint32_t param);
++
++/* The savedata work runs on a thread of its own, as the PSP's utility does: the game's frames go on while a save is
++ * written (a crash-safe save flushes the card, hundreds of milliseconds on an SD card), and the dialog stays RUNNING
++ * until the work is done. One job at a time. Starting a dialog, shutting one down, a guest reset and the process's
++ * exit wait for a job in flight, so nothing writes guest memory or the card behind them. */
++static pthread_mutex_t s_sd_job_m = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_sd_job_cv = PTHREAD_COND_INITIALIZER;
++static int s_sd_job_thread_on, s_sd_job_pending, s_sd_job_running;
++static uint32_t s_sd_job_param, s_sd_job_size, s_sd_job_generation;
++
++/* the work's result, unless the dialog was reset or started again meanwhile */
++static void savedata_job_done(uint32_t generation, uint32_t result) {
++    dialog_lock();
++    if (generation == s_dlg_generation) {
++        s_dlg_result = result;
++        s_dlg_work_done = 1;
++    }
++    dialog_unlock();
++}
++
++static void *savedata_job_thread(void *arg) {
++    (void)arg;
++    sr_ge_vram_writes_deferred();   /* the VRAM this thread writes is told to the GE by the game thread */
++    pthread_mutex_lock(&s_sd_job_m);
++    for (;;) {
++        while (!s_sd_job_pending) pthread_cond_wait(&s_sd_job_cv, &s_sd_job_m);
++        const uint32_t param = s_sd_job_param, size = s_sd_job_size, generation = s_sd_job_generation;
++        s_sd_job_pending = 0;
++        s_sd_job_running = 1;
++        pthread_mutex_unlock(&s_sd_job_m);
++        savedata_job_done(generation, sr_savedata_execute_sized(param, size));
++        pthread_mutex_lock(&s_sd_job_m);
++        s_sd_job_running = 0;
++        pthread_cond_broadcast(&s_sd_job_cv);
++    }
++    return NULL;
++}
++
++/* wait until no savedata job is queued or running */
++static void savedata_job_idle(void) {
++    pthread_mutex_lock(&s_sd_job_m);
++    while (s_sd_job_pending || s_sd_job_running) pthread_cond_wait(&s_sd_job_cv, &s_sd_job_m);
++    pthread_mutex_unlock(&s_sd_job_m);
++}
++
++/* on the game thread: the job done, and what it wrote to VRAM told to the GE */
++static void savedata_job_wait(void) {
++    savedata_job_idle();
++    sr_ge_vram_deferred_commit();
++}
++
++/* hand the dialog's work to the savedata thread */
++static void savedata_job_post(uint32_t param, uint32_t size, uint32_t generation) {
++#ifdef SR_HLE_THREAD_SELFTEST
++    /* the self-tests step the dialog call by call: the work completes inside Update */
++    savedata_job_done(generation, sr_savedata_execute_sized(param, size));
++#else
++    pthread_mutex_lock(&s_sd_job_m);
++    if (!s_sd_job_thread_on) {
++        pthread_t t;
++        const int err = pthread_create(&t, NULL, savedata_job_thread, NULL);
++        if (err != 0) {
++            pthread_mutex_unlock(&s_sd_job_m);
++            fprintf(stderr, "savedata: no thread for the work (error %d): the operation is refused\n", err);
++            savedata_job_done(generation, sr_savedata_refused(param));
++            return;
++        }
++        pthread_detach(t);
++        (void)pthread_setname_np(t, "savedata");
++        s_sd_job_thread_on = 1;
++        atexit(savedata_job_idle);
++    }
++    s_sd_job_param = param;
++    s_sd_job_size = size;
++    s_sd_job_generation = generation;
++    s_sd_job_pending = 1;
++    pthread_cond_broadcast(&s_sd_job_cv);
++    pthread_mutex_unlock(&s_sd_job_m);
++#endif
++}
+ 
+ enum { SR_UTILITY_STORAGE_GAMEDATA = 1, SR_UTILITY_STORAGE_GAMESHARING = 2 };
+ 
+@@ -349,6 +431,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
+     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
+     if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+     const uint32_t size = MEM_R32(A0);
++    savedata_job_wait();
+     dialog_lock();
+     const uint32_t claim = utility_slot_claim_locked(UTILITY_SLOT_SAVEDATA);
+     if (claim) {
+@@ -410,21 +493,14 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
+         size = s_dlg_param_size;
+         generation = s_dlg_generation;
+     } else if (s_dlg_status == 2 && s_dlg_work_done) {  /* the work completed: FINISHED */
++        sr_ge_vram_deferred_commit();
+         s_dlg_status = 3;
+         if (s_dlg_param) MEM_W32(s_dlg_param + 0x1c, s_dlg_result);
+         if (getenv("SR_DLGLOG")) fprintf(stderr, "SavedataUpdate: FINISHED result=0x%08x written to 0x%08x\n",
+                                          s_dlg_result, s_dlg_param + 0x1c);
+     }
+     dialog_unlock();
+-    if (param) {
+-        uint32_t result = sr_savedata_execute_sized(param, size);
+-        dialog_lock();
+-        if (generation == s_dlg_generation) {
+-            s_dlg_result = result;
+-            s_dlg_work_done = 1;
+-        }
+-        dialog_unlock();
+-    }
++    if (param) savedata_job_post(param, size, generation);
+     return 0;
+ }
+ /* A savedata shutdown ends on a priority-0x20 thread, whatever the dialog's own thread
+@@ -439,6 +515,7 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
+ static uint32_t h_DlgShutdown(CpuState *s) {
+     (void)s;
+     const int caller_priority = sched_current_priority();
++    savedata_job_wait();
+     dialog_lock();
+     if (s_utility_slot != UTILITY_SLOT_SAVEDATA) {
+         dialog_unlock();
+@@ -555,6 +632,18 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
           * answer into options left buttonPressed 0, which a yes/no caller reads as "no". */
          else if (kind == UTILITY_MSG && MEM_R32(param) >= 0x244u)
              MEM_W32(param + 0x240, msg_dialog_default_answer(param));
@@ -21,3 +157,11 @@ index c4c53af9..bf6daaf8 100644
          dialog_lock();
          if (generation == d->generation) {
              d->result = result;
+@@ -1132,6 +1221,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
+     s_osk_repeat = NULL;
+     s_osk_script_read = 0;
+     memset(s_osk_answers, 0, sizeof(s_osk_answers));
++    savedata_job_wait();
+     dialog_lock();
+     utility_dialogs_reset_locked();
+     dialog_unlock();
