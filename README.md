@@ -30,7 +30,9 @@ The translator and the runtime's base are [Nakagawa Recomp](https://github.com/J
   renderer calls its functions through pointers of the same names (`runtime/brick/vk_fns.h`).
 - **Screen:** frames in pages of fb0. The Brick's from page 16, at 1024x768; an H700's after NextUI's two pages (where Deadstation
   Portable draws its menu over the game), at the screen's own size, spaced to the driver's alignment (three pages on an RG SP,
-  four elsewhere), the game's picture in the 4:3 middle (640x480). A portrait screen (the RG28XX) ends the run with that error.
+  four elsewhere). The game's picture as large as the screen holds it: with Vert+ (below) it fills the screen and is drawn
+  straight into the pages; a frame of another shape (the PSP's 480x272) is copied onto them, letterboxed. A portrait screen (the
+  RG28XX) ends the run with that error.
   The panel as near the PSP's 59.94 Hz as it goes: the Brick's DSI 788 lines a frame, an H700's dots a line within 1%.
 - **Pad:** the device's own codes (the Brick's `TRIMUI Player1`, an H700's `ANBERNIC-keys`), L3 and R3 by either name (the Brick's
   FN1 and FN2); an H700's left stick, where it has one, is the PSP's nub.
@@ -67,4 +69,6 @@ module's functions they call; `[[patch]]`, each with `name`, `old` and `new`). F
 - `deadstation_module_setting(key, value)`: a setting from the manifest, at the start and when it changes.
 - `sdk_module_frame()`: once a frame on the game's thread.
 - `sdk_sprite_draw(SdkSpriteDraw *)`: each 2D draw, to move, extend or drop it (HUD and menu layout).
-- `sdk_vplus_rows()`: rows shown above and below the PSP's 272 (a 4:3 picture).
+- `sdk_vplus_rows()`: rows the module can show above and below the PSP's 272 on a 4:3 screen (44: 480x360). The SDK shows as
+  many of them as fill the screen (all 44 on the Brick and an RG40XXH, 24 on an RG SP's 720x480); the module's own layout reads
+  the rows shown from `sr_vplus_rows()`.

@@ -1,8 +1,8 @@
 // The handheld's Vulkan for Nakagawa's GE (gpu_sdl3vk/ge_gpu.c): its three calls into an SDL3 window (sdl3vk.h) answered by the
 // presenter (video.h, panel.h: fb0's pages, no window). The device is the presenter's. A GE frame was drawn by its own pass
 // straight into the next page (sdl3vk_pages, sdl3vk_present_page: the page handed to the panel as it is), or is drawn onto the next
-// page from the GE's image (sdl3vk_present_view_ex), the PSP's picture letterboxed until the game draws 4:3 itself. A frame the GE
-// didn't draw (gegpu_present: not resident) comes as pixels (brick_video_frame).
+// page from the GE's image (sdl3vk_present_view_ex), the PSP's picture letterboxed until the game draws the screen's shape itself
+// (Vert+: brick_vplus_rows). A frame the GE didn't draw (gegpu_present: not resident) comes as pixels (brick_video_frame).
 #include "video.h"
 #include "log.h"
 
@@ -11,6 +11,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 extern "C" {
 #include "gpu_sdl3vk/sdl3vk.h"
@@ -39,37 +44,64 @@ bool givenUp()
 	return true;
 }
 
-// the game's picture in the 4:3 middle of the page (the Brick's whole 1024 x 768, an H700's 640 x 480: all of an RG40XXH's, the
-// middle of an RG SP's 720 x 480), letterboxed in it. The GE draws it at that size (brick_render_scale): shown 1:1
+// the game's picture as large as the page holds it, in its middle (letterboxed or pillarboxed). The GE draws it at that size
+// (brick_render_scale): shown 1:1
 void letterbox(uint32_t w, uint32_t h)
 {
 	const vk::Extent2D page = video.panel().extent();
-	const uint32_t aw = std::min(page.width, page.height * 4 / 3), ah = aw * 3 / 4;
-	uint32_t dw = aw, dh = (uint32_t)((uint64_t)aw * h / w);
-	if (dh > ah)
-		dh = ah, dw = (uint32_t)((uint64_t)ah * w / h);
+	uint32_t dw = page.width, dh = (uint32_t)((uint64_t)page.width * h / w);
+	if (dh > page.height)
+		dh = page.height, dw = (uint32_t)((uint64_t)page.height * w / h);
 	video.setPicture((page.width - dw) / 2, (page.height - dh) / 2, dw, dh);
 }
 
 }	// namespace
 
 // the scale the GE draws the game's picture at (gegpu_init): the size it is shown at, so the picture is drawn at the screen's own
-// resolution (Vert+'s 480 x 360 at 32 / 15 on the Brick's 1024 x 768, at 4 / 3 on an H700's 640 x 480). A picture of guest_w x
-// guest_h guest pixels fills the 4:3 middle of the page (letterbox) at num / den device pixels a guest pixel: the smaller of the
-// two axes' scales, the picture never cut
+// resolution (Vert+'s 480 x 360 at 32 / 15 on the Brick's 1024 x 768 and at 4 / 3 on an RG40XXH's 640 x 480, its 480 x 320 at
+// 3 / 2 on an RG SP's 720 x 480: brick_vplus_rows). A picture of guest_w x guest_h guest pixels fills the page as far as it can
+// (letterbox) at num / den device pixels a guest pixel: the smaller of the two axes' scales, the picture never cut
 extern "C" int brick_render_scale(uint32_t guest_w, uint32_t guest_h, uint32_t *num, uint32_t *den)
 {
 	if (!video.ready() || guest_w == 0 || guest_h == 0)
 		return 0;
 	const vk::Extent2D page = video.panel().extent();
-	const uint32_t aw = std::min(page.width, page.height * 4 / 3), ah = aw * 3 / 4;
-	if ((uint64_t)aw * guest_h <= (uint64_t)ah * guest_w)
-		*num = aw, *den = guest_w;
+	if ((uint64_t)page.width * guest_h <= (uint64_t)page.height * guest_w)
+		*num = page.width, *den = guest_w;
 	else
-		*num = ah, *den = guest_h;
+		*num = page.height, *den = guest_h;
 	DS_LOG("brick video: the GE draws the picture at the screen's resolution: %u x %u guest pixels at %u / %u", guest_w, guest_h,
 			*num, *den);
 	return 1;
+}
+
+// Vert+'s rows for this screen (ge.c's sr_vplus_rows: a module's rows capped by these): the rows above and below the PSP's 272 that
+// make its 480 columns, shown at the screen's width, as tall as the screen, so the GE's frame fills a page and is drawn straight
+// into it (ge_gpu.c's pages_init). Never more than most (the module's rows for a 4:3 screen), never below 0. The Brick's 1024 x 768 and an RG40XXH's 640 x 480: 44
+// (480 x 360); an RG SP's 720 x 480: 24 (480 x 320). Read from fb0's mode where the presenter isn't up yet: the same either way.
+extern "C" int brick_vplus_rows(int most)
+{
+	uint32_t w = 0, h = 0;
+	if (video.ready())
+	{
+		const vk::Extent2D page = video.panel().extent();
+		w = page.width, h = page.height;
+	}
+	else if (const int fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC); fd >= 0)
+	{
+		fb_var_screeninfo mode {};
+		if (ioctl(fd, FBIOGET_VSCREENINFO, &mode) == 0)
+			w = mode.xres, h = mode.yres;
+		close(fd);
+	}
+	if (w == 0 || h == 0)
+	{
+		DS_LOG("brick video: Vert+: the screen's size unknown: %d rows, as for 4:3", most);
+		return most;
+	}
+	const int rows = std::clamp(((int)((uint64_t)h * 480u / w) - 272) / 2, 0, std::max(most, 0));
+	DS_LOG("brick video: Vert+: %d rows above and below the PSP's 272 on the screen's %u x %u (480 x %d)", rows, w, h, 272 + 2 * rows);
+	return rows;
 }
 
 extern "C" int brick_video_init(void)
